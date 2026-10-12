@@ -1,0 +1,2123 @@
+"""Command-line interface for Arsenal."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from arsenal import catalog
+from arsenal.archive import inspect as archive_inspect
+from arsenal.core.config import Config, load_config, resolve_config_path
+from arsenal.core.errors import (
+    EXIT_CONFIG,
+    EXIT_ERROR,
+    EXIT_FINDINGS,
+    EXIT_OK,
+    EXIT_USAGE,
+    ArsenalError,
+    ConfigError,
+    InputError,
+    UsageError,
+)
+from arsenal.core.logging import configure_logging, get_logger
+from arsenal.core.output import (
+    JSON,
+    PLAIN,
+    TERMINAL,
+    emit,
+    emit_bytes,
+    emit_error,
+    format_kv,
+    format_table,
+    heading,
+    human_size,
+    normalize_format,
+    set_color_enabled,
+    status_marker,
+    style,
+    dim,
+)
+from arsenal.ctf import codecs as ctf_codecs
+from arsenal.ctf import hashing as ctf_hashing
+from arsenal.ctf import identify as ctf_identify
+from arsenal.ctf import xor as ctf_xor
+from arsenal.forensics import entropy as forensics_entropy
+from arsenal.forensics import hexdump as forensics_hexdump
+from arsenal.forensics import strings as forensics_strings
+from arsenal.fs import filetype as fs_filetype
+from arsenal.fs import info as fs_info
+from arsenal.fs import tree as fs_tree
+from arsenal.linux import disk as linux_disk
+from arsenal.linux import listening as linux_listening
+from arsenal.linux import sysinfo as linux_sysinfo
+from arsenal.recon import cookies as recon_cookies
+from arsenal.recon import headers as recon_headers
+from arsenal.recon import http as recon_http
+from arsenal.recon import indicators as recon_indicators
+from arsenal.recon import js as recon_js
+from arsenal.recon import normalize as recon_normalize
+from arsenal.recon import resolve as recon_resolve
+from arsenal.recon import scope as recon_scope
+from arsenal.recon import urlparts as recon_urlparts
+from arsenal.recon import urls as recon_urls
+from arsenal.secrets import scan as secrets_scan
+from arsenal.recon.http import (
+    DEFAULT_DELAY as HTTP_DEFAULT_DELAY,
+)
+from arsenal.recon.http import MAX_DELAY as HTTP_MAX_DELAY
+from arsenal.recon.http import MAX_LIMIT as HTTP_MAX_LIMIT
+from arsenal.recon.http import MAX_TIMEOUT as HTTP_MAX_TIMEOUT
+from arsenal.recon.http import STATUS_ORDER as HTTP_STATUS_ORDER
+from arsenal.recon.input import read_file_text, read_lines
+from arsenal.recon.resolve import (
+    DEFAULT_TIMEOUT,
+    MAX_TIMEOUT,
+    STATUS_ORDER,
+    STATUS_RESOLVED,
+)
+from arsenal.version import get_version
+
+DISPLAY_NAME = "Arsenal"
+PACKAGE_NAME = "arsenal"
+MINIMUM_PYTHON = (3, 11)
+EXPECTED_CATEGORY_COUNT = 7
+
+_ERROR_TYPES = {
+    UsageError: "usage",
+    InputError: "input",
+    ConfigError: "config",
+}
+
+
+def _add_output_flag(
+    parser: argparse.ArgumentParser, *, suppress: bool = True
+) -> None:
+    parser.add_argument(
+        "--output",
+        "-o",
+        "-f",
+        "--format",
+        dest="output_format",
+        default=argparse.SUPPRESS if suppress else None,
+        metavar="FORMAT",
+        help="output format: terminal, plain, or json (overrides configuration)",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Build the root argument parser with all registered subcommands."""
+    parser = argparse.ArgumentParser(
+        prog="arsenal",
+        description=(
+            "Modular security toolkit for authorized reconnaissance, CTF "
+            "utilities, and everyday Linux tasks."
+        ),
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {get_version()}",
+    )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="count",
+        default=0,
+        help="increase log verbosity (repeat for more)",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="path to a configuration file",
+    )
+    parser.add_argument(
+        "--no-color",
+        dest="no_color",
+        action="store_true",
+        help="disable colored terminal output",
+    )
+    _add_output_flag(parser, suppress=False)
+
+    subparsers = parser.add_subparsers(dest="command", metavar="command", required=True)
+
+    doctor = subparsers.add_parser(
+        "doctor",
+        help="check the environment and installation health",
+        description="Run read-only environment and installation checks.",
+    )
+    _add_output_flag(doctor)
+
+    list_parser = subparsers.add_parser(
+        "list",
+        help="show Arsenal categories and command status",
+        description="List Arsenal categories and which commands are implemented.",
+    )
+    _add_output_flag(list_parser)
+
+    linux_parser = subparsers.add_parser(
+        "linux",
+        help="everyday Linux utilities",
+        description="Read-only system inspection helpers for routine Linux tasks.",
+    )
+    linux_subparsers = linux_parser.add_subparsers(
+        dest="linux_command", metavar="command", required=True
+    )
+
+    sysinfo_parser = linux_subparsers.add_parser(
+        "sysinfo",
+        help="summarize host, kernel, and uptime details",
+        description="Report read-only system information for the local host.",
+    )
+    _add_output_flag(sysinfo_parser)
+
+    disk_parser = linux_subparsers.add_parser(
+        "disk",
+        help="report filesystem usage",
+        description="Report filesystem usage for detected mount points.",
+    )
+    disk_parser.add_argument(
+        "--all",
+        dest="all_fs",
+        action="store_true",
+        help="include non-device mounts such as tmpfs and pseudo filesystems",
+    )
+    disk_parser.add_argument(
+        "--mount",
+        dest="mounted_paths",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="also report usage for the given mount point (repeatable)",
+    )
+    _add_output_flag(disk_parser)
+
+    listening_parser = linux_subparsers.add_parser(
+        "listening",
+        help="list locally listening TCP and UDP sockets",
+        description=(
+            "Report locally listening TCP and UDP sockets using iproute2's ss."
+        ),
+    )
+    _add_output_flag(listening_parser)
+
+    recon_parser = subparsers.add_parser(
+        "recon",
+        help="bug bounty reconnaissance",
+        description=(
+            "Scoped reconnaissance helpers for authorized bug bounty targets."
+        ),
+    )
+    recon_subparsers = recon_parser.add_subparsers(
+        dest="recon_command", metavar="command", required=True
+    )
+
+    normalize_parser = recon_subparsers.add_parser(
+        "normalize",
+        help="canonicalize hostname lists",
+        description="Lower-case hostnames, strip one trailing dot, sort, and dedupe.",
+    )
+    normalize_parser.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="read hostnames from FILE instead of stdin",
+    )
+    _add_output_flag(normalize_parser)
+
+    scope_parser = recon_subparsers.add_parser(
+        "scope",
+        help="classify hostnames against a scope",
+        description="Classify each input hostname as in scope or out of scope.",
+    )
+    scope_parser.add_argument(
+        "--scope",
+        type=Path,
+        required=True,
+        metavar="FILE",
+        help="scope file with one authorized hostname per line",
+    )
+    scope_parser.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="read hostnames from FILE instead of stdin",
+    )
+    _add_output_flag(scope_parser)
+
+    dns_parser = recon_subparsers.add_parser(
+        "dns",
+        help="resolve DNS records for a host",
+        description="Resolve addresses for hosts within an authorized scope.",
+    )
+    dns_parser.add_argument(
+        "--scope",
+        type=Path,
+        required=True,
+        metavar="FILE",
+        help="scope file with one authorized hostname per line",
+    )
+    dns_parser.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="read hostnames from FILE instead of stdin",
+    )
+    dns_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_TIMEOUT,
+        metavar="SECONDS",
+        help=(
+            f"per-host lookup timeout "
+            f"(default {DEFAULT_TIMEOUT:g}, max {MAX_TIMEOUT:g})"
+        ),
+    )
+    dns_parser.add_argument(
+        "hosts",
+        nargs="*",
+        metavar="HOST",
+        help="hostnames to resolve (with --input or via stdin otherwise)",
+    )
+    _add_output_flag(dns_parser)
+
+    http_parser = recon_subparsers.add_parser(
+        "http",
+        help="probe HTTP(S) targets within a scope",
+        description=(
+            "Probe authorized HTTP(S) targets read-only with bounded timeouts. "
+            "Out-of-scope hosts are never contacted and redirects are not "
+            "followed automatically."
+        ),
+    )
+    http_parser.add_argument(
+        "--scope",
+        type=Path,
+        required=True,
+        metavar="FILE",
+        help="scope file with one authorized hostname per line",
+    )
+    http_parser.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="read targets from FILE instead of stdin",
+    )
+    http_parser.add_argument(
+        "--scheme",
+        dest="schemes",
+        action="append",
+        choices=list(recon_http.SUPPORTED_SCHEMES),
+        default=None,
+        metavar="SCHEME",
+        help="scheme for bare hostnames (default https; repeatable)",
+    )
+    http_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=recon_http.DEFAULT_TIMEOUT,
+        metavar="SECONDS",
+        help=(
+            f"per-request timeout "
+            f"(default {recon_http.DEFAULT_TIMEOUT:g}, max {recon_http.MAX_TIMEOUT:g})"
+        ),
+    )
+    http_parser.add_argument(
+        "--limit",
+        type=int,
+        default=recon_http.DEFAULT_LIMIT,
+        metavar="COUNT",
+        help=(
+            f"maximum number of requests per run "
+            f"(default {recon_http.DEFAULT_LIMIT}, max {recon_http.MAX_LIMIT})"
+        ),
+    )
+    http_parser.add_argument(
+        "--delay",
+        type=float,
+        default=recon_http.DEFAULT_DELAY,
+        metavar="SECONDS",
+        help=(
+            f"delay between requests "
+            f"(default {recon_http.DEFAULT_DELAY:g}, max {recon_http.MAX_DELAY:g})"
+        ),
+    )
+    http_parser.add_argument(
+        "targets",
+        nargs="*",
+        metavar="TARGET",
+        help="hostname or HTTP(S) URL to probe (with --input or stdin otherwise)",
+    )
+    _add_output_flag(http_parser)
+
+    urls_parser = recon_subparsers.add_parser(
+        "urls",
+        help="normalize and filter HTTP(S) URLs",
+        description=(
+            "Normalize, deduplicate, and filter HTTP(S) URL lists without "
+            "contacting any URL."
+        ),
+    )
+    urls_parser.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="read URLs from FILE instead of stdin",
+    )
+    urls_parser.add_argument(
+        "--filter-host",
+        dest="filter_hosts",
+        action="append",
+        default=[],
+        metavar="HOST",
+        help="keep URLs whose hostname equals HOST or is a subdomain (repeatable)",
+    )
+    urls_parser.add_argument(
+        "--filter-extension",
+        dest="filter_extensions",
+        action="append",
+        default=[],
+        metavar="EXT",
+        help="keep URLs whose path ends with .EXT (repeatable)",
+    )
+    urls_parser.add_argument(
+        "--with-query",
+        action="store_true",
+        help="keep only URLs that have query parameters",
+    )
+    _add_output_flag(urls_parser)
+
+    js_parser = recon_subparsers.add_parser(
+        "js",
+        help="extract candidates from JavaScript files",
+        description=(
+            "Extract candidate absolute URLs, root-relative paths, and API "
+            "endpoints from local JavaScript files without executing them."
+        ),
+    )
+    js_parser.add_argument(
+        "paths",
+        nargs="+",
+        type=Path,
+        metavar="PATH",
+        help="local JavaScript file to analyze",
+    )
+    _add_output_flag(js_parser)
+
+    urlparts_parser = recon_subparsers.add_parser(
+        "urlparts",
+        help="analyze URLs and query strings",
+        description=(
+            "Decompose HTTP(S) URLs into components and query parameters "
+            "without any network activity."
+        ),
+    )
+    urlparts_parser.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="read URLs from FILE instead of stdin",
+    )
+    urlparts_parser.add_argument(
+        "urls",
+        nargs="*",
+        metavar="URL",
+        help="HTTP(S) URL to analyze (with --input or stdin otherwise)",
+    )
+    _add_output_flag(urlparts_parser)
+
+    headers_parser = recon_subparsers.add_parser(
+        "headers",
+        help="parse HTTP header blocks from input",
+        description=(
+            "Parse a raw HTTP response dump (status line plus headers) or "
+            "bare header lines from local input. Offline; nothing is fetched."
+        ),
+    )
+    headers_parser.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="read the header block from FILE instead of stdin",
+    )
+    headers_parser.add_argument(
+        "block",
+        nargs="*",
+        metavar="LINE",
+        help="header lines to parse (with --input or stdin otherwise)",
+    )
+    _add_output_flag(headers_parser)
+
+    cookies_parser = recon_subparsers.add_parser(
+        "cookies",
+        help="parse Cookie and Set-Cookie headers",
+        description=(
+            "Parse Cookie/Set-Cookie headers or bare cookie strings from "
+            "local input. Offline; nothing is fetched."
+        ),
+    )
+    cookies_parser.add_argument(
+        "--show-values",
+        dest="show_values",
+        action="store_true",
+        help="display cookie values (hidden and redacted by default)",
+    )
+    cookies_parser.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="read cookie input from FILE instead of stdin",
+    )
+    cookies_parser.add_argument(
+        "block",
+        nargs="*",
+        metavar="LINE",
+        help="cookie input to parse (with --input or stdin otherwise)",
+    )
+    _add_output_flag(cookies_parser)
+
+    indicators_parser = recon_subparsers.add_parser(
+        "indicators",
+        help="extract IPs, domains, URLs, and emails",
+        description=(
+            "Extract IPv4 addresses, domains, HTTP(S) URLs, and email "
+            "addresses from local text. Offline; nothing is fetched."
+        ),
+    )
+    indicators_parser.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="read text from FILE instead of stdin",
+    )
+    indicators_parser.add_argument(
+        "texts",
+        nargs="*",
+        metavar="TEXT",
+        help="text to analyze (with --input or stdin otherwise)",
+    )
+    _add_output_flag(indicators_parser)
+
+    ctf_parser = subparsers.add_parser(
+        "ctf",
+        help="CTF utilities",
+        description="Encoding, decoding, hashing, and analysis helpers for CTF work.",
+    )
+    ctf_subparsers = ctf_parser.add_subparsers(
+        dest="ctf_command", metavar="command", required=True
+    )
+
+    encode_parser = ctf_subparsers.add_parser(
+        "encode",
+        help="encode data using a selected scheme",
+        description=(
+            "Encode input with base64, URL, or hex encoding. Input is UTF-8 "
+            "text from arguments, FILE, or stdin."
+        ),
+    )
+    encode_parser.add_argument(
+        "--scheme",
+        required=True,
+        metavar="SCHEME",
+        help="encoding scheme: base64, url, or hex",
+    )
+    encode_parser.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="read data from FILE instead of stdin",
+    )
+    encode_parser.add_argument(
+        "data",
+        nargs="*",
+        metavar="DATA",
+        help="text to encode (with --input or stdin otherwise)",
+    )
+    _add_output_flag(encode_parser)
+
+    decode_parser = ctf_subparsers.add_parser(
+        "decode",
+        help="decode data using a selected scheme",
+        description=(
+            "Decode base64, URL, or hex input strictly. Malformed input is "
+            "reported as an error, never silently altered."
+        ),
+    )
+    decode_parser.add_argument(
+        "--scheme",
+        required=True,
+        metavar="SCHEME",
+        help="decoding scheme: base64, url, or hex",
+    )
+    decode_parser.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="read data from FILE instead of stdin",
+    )
+    decode_parser.add_argument(
+        "data",
+        nargs="*",
+        metavar="DATA",
+        help="encoded data to decode (with --input or stdin otherwise)",
+    )
+    _add_output_flag(decode_parser)
+
+    hash_parser = ctf_subparsers.add_parser(
+        "hash",
+        help="compute hashes for strings and files",
+        description=(
+            "Compute cryptographic hashes for files (streamed) or one text "
+            "string using standard-library algorithms."
+        ),
+    )
+    hash_parser.add_argument(
+        "--algorithm",
+        "-a",
+        required=True,
+        metavar="NAME",
+        help="hash algorithm (e.g. sha256, sha512, blake2b, md5)",
+    )
+    hash_parser.add_argument(
+        "--text",
+        default=None,
+        metavar="STRING",
+        help="hash STRING instead of files or stdin",
+    )
+    hash_parser.add_argument(
+        "files",
+        nargs="*",
+        type=Path,
+        metavar="FILE",
+        help="file to hash (with --text excluded, or stdin when omitted)",
+    )
+    _add_output_flag(hash_parser)
+
+    xor_parser = ctf_subparsers.add_parser(
+        "xor",
+        help="apply repeating-key XOR with a supplied key",
+        description=(
+            "Apply a repeating XOR key to supplied data and show the "
+            "reversible hexadecimal result. XOR is not encryption: applying "
+            "the same key again restores the original data."
+        ),
+    )
+    xor_parser.add_argument(
+        "--key",
+        required=True,
+        metavar="KEY",
+        help="repeating XOR key (required; never empty)",
+    )
+    xor_parser.add_argument(
+        "--key-hex",
+        action="store_true",
+        help="interpret --key as hexadecimal",
+    )
+    xor_parser.add_argument(
+        "--hex",
+        dest="hex_input",
+        action="store_true",
+        help="interpret the input data as hexadecimal",
+    )
+    xor_parser.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="read data from FILE instead of stdin",
+    )
+    xor_parser.add_argument(
+        "data",
+        nargs="*",
+        metavar="DATA",
+        help="data to XOR (with --input or stdin otherwise)",
+    )
+    _add_output_flag(xor_parser)
+
+    identify_parser = ctf_subparsers.add_parser(
+        "identify",
+        help="guess hash formats, encodings, and file signatures",
+        description=(
+            "Heuristically guess hash formats, encodings, and, for "
+            "--file inputs, recognizable file signatures. Every guess is "
+            "labelled a candidate; identification is never definitive."
+        ),
+    )
+    identify_parser.add_argument(
+        "--file",
+        dest="files",
+        action="append",
+        type=Path,
+        default=[],
+        metavar="PATH",
+        help="local file to inspect for signature candidates (repeatable)",
+    )
+    identify_parser.add_argument(
+        "inputs",
+        nargs="*",
+        metavar="INPUT",
+        help="input to identify (stdin when omitted)",
+    )
+    _add_output_flag(identify_parser)
+
+    fs_parser = subparsers.add_parser(
+        "fs",
+        help="filesystem inspection",
+        description="Read-only local file and directory inspection helpers.",
+    )
+    fs_subparsers = fs_parser.add_subparsers(
+        dest="fs_command", metavar="command", required=True
+    )
+
+    fs_info_parser = fs_subparsers.add_parser(
+        "info",
+        help="show file and directory metadata",
+        description="Show read-only metadata for files and directories.",
+    )
+    fs_info_parser.add_argument(
+        "paths",
+        nargs="+",
+        type=Path,
+        metavar="PATH",
+        help="file or directory to inspect",
+    )
+    _add_output_flag(fs_info_parser)
+
+    fs_type_parser = fs_subparsers.add_parser(
+        "type",
+        help="inspect file signatures and content",
+        description=(
+            "Report file signatures and basic content type. Files are never "
+            "executed; unmatched content is reported as unknown."
+        ),
+    )
+    fs_type_parser.add_argument(
+        "paths",
+        nargs="+",
+        type=Path,
+        metavar="PATH",
+        help="file to inspect",
+    )
+    _add_output_flag(fs_type_parser)
+
+    fs_tree_parser = fs_subparsers.add_parser(
+        "tree",
+        help="enumerate a directory tree within limits",
+        description=(
+            "Enumerate a directory tree with explicit depth and entry "
+            "limits. Symlinks are never followed."
+        ),
+    )
+    fs_tree_parser.add_argument(
+        "path",
+        type=Path,
+        metavar="PATH",
+        help="directory to enumerate",
+    )
+    fs_tree_parser.add_argument(
+        "--max-depth",
+        type=int,
+        default=fs_tree.DEFAULT_MAX_DEPTH,
+        metavar="N",
+        help=f"maximum directory depth (default {fs_tree.DEFAULT_MAX_DEPTH})",
+    )
+    fs_tree_parser.add_argument(
+        "--max-entries",
+        type=int,
+        default=fs_tree.MAX_ENTRIES,
+        metavar="N",
+        help=f"maximum entries to visit (default {fs_tree.MAX_ENTRIES})",
+    )
+    _add_output_flag(fs_tree_parser)
+
+    forensics_parser = subparsers.add_parser(
+        "forensics",
+        help="forensics and reverse engineering",
+        description=(
+            "Local binary inspection helpers for learning and CTF workflows. "
+            "Inputs are treated as untrusted data and never executed."
+        ),
+    )
+    forensics_subparsers = forensics_parser.add_subparsers(
+        dest="forensics_command", metavar="command", required=True
+    )
+
+    hexdump_parser = forensics_subparsers.add_parser(
+        "hexdump",
+        help="dump file bytes at an offset",
+        description=(
+            "Dump file bytes in hex and ASCII with configurable offset and "
+            "limit. Bounded; large dumps are rejected, not truncated silently."
+        ),
+    )
+    hexdump_parser.add_argument(
+        "path",
+        type=Path,
+        metavar="FILE",
+        help="file to dump",
+    )
+    hexdump_parser.add_argument(
+        "--offset",
+        type=int,
+        default=0,
+        metavar="N",
+        help="byte offset to start at (default 0)",
+    )
+    hexdump_parser.add_argument(
+        "--length",
+        type=int,
+        default=forensics_hexdump.DEFAULT_LIMIT,
+        metavar="N",
+        help=f"maximum bytes to dump (default {forensics_hexdump.DEFAULT_LIMIT})",
+    )
+    _add_output_flag(hexdump_parser)
+
+    strings_parser = forensics_subparsers.add_parser(
+        "strings",
+        help="extract printable strings from files",
+        description=(
+            "Extract printable ASCII runs of at least MIN-LENGTH from a "
+            "file, bounded by an explicit string-count limit."
+        ),
+    )
+    strings_parser.add_argument(
+        "path",
+        type=Path,
+        metavar="FILE",
+        help="file to scan",
+    )
+    strings_parser.add_argument(
+        "--min-length",
+        type=int,
+        default=forensics_strings.DEFAULT_MIN_LENGTH,
+        metavar="N",
+        help=f"minimum string length (default {forensics_strings.DEFAULT_MIN_LENGTH})",
+    )
+    strings_parser.add_argument(
+        "--max-strings",
+        type=int,
+        default=forensics_strings.MAX_STRINGS,
+        metavar="N",
+        help=f"maximum strings to report (default {forensics_strings.MAX_STRINGS})",
+    )
+    _add_output_flag(strings_parser)
+
+    entropy_parser = forensics_subparsers.add_parser(
+        "entropy",
+        help="estimate byte entropy heuristically",
+        description=(
+            "Estimate Shannon entropy per file as a heuristic indicator. "
+            "High entropy does not prove encryption or malware."
+        ),
+    )
+    entropy_parser.add_argument(
+        "paths",
+        nargs="+",
+        type=Path,
+        metavar="FILE",
+        help="file to analyze",
+    )
+    _add_output_flag(entropy_parser)
+
+    secrets_parser = subparsers.add_parser(
+        "secrets",
+        help="detect likely secrets in files",
+        description=(
+            "Local, read-only secret scanning for code and configuration. "
+            "Values that trigger findings are redacted in every output mode."
+        ),
+    )
+    secrets_subparsers = secrets_parser.add_subparsers(
+        dest="secrets_command", metavar="command", required=True
+    )
+    scan_parser = secrets_subparsers.add_parser(
+        "scan",
+        help="scan a file or directory for likely secrets",
+        description=(
+            "Scan a single file or a directory tree for confirmed secret "
+            "patterns and high-entropy candidates. Findings are labelled "
+            "confirmed or candidate; matched values never appear in output."
+        ),
+    )
+    scan_parser.add_argument(
+        "target",
+        type=Path,
+        metavar="PATH",
+        help="file or directory to scan",
+    )
+    scan_parser.add_argument(
+        "--exclude",
+        dest="excludes",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="skip directories whose name or fnmatch pattern matches (repeatable)",
+    )
+    scan_parser.add_argument(
+        "--max-size",
+        type=int,
+        default=secrets_scan.DEFAULT_MAX_FILE_SIZE,
+        metavar="BYTES",
+        help=f"skip files larger than BYTES (default {secrets_scan.DEFAULT_MAX_FILE_SIZE})",
+    )
+    scan_parser.add_argument(
+        "--max-results",
+        type=int,
+        default=secrets_scan.DEFAULT_MAX_RESULTS,
+        metavar="N",
+        help=f"stop after N findings (default {secrets_scan.DEFAULT_MAX_RESULTS})",
+    )
+    scan_parser.add_argument(
+        "--min-severity",
+        choices=secrets_scan.SEVERITY_ORDER,
+        default=secrets_scan.DEFAULT_MIN_SEVERITY,
+        metavar="LEVEL",
+        help=(
+            f"report only findings at or above LEVEL "
+            f"(default {secrets_scan.DEFAULT_MIN_SEVERITY})"
+        ),
+    )
+    scan_parser.add_argument(
+        "--fail-on",
+        choices=("none",) + secrets_scan.SEVERITY_ORDER,
+        default=secrets_scan.DEFAULT_FAIL_ON,
+        metavar="LEVEL",
+        help=(
+            f"exit with code {EXIT_FINDINGS} when a finding is at or above "
+            f"LEVEL; none never fails (default {secrets_scan.DEFAULT_FAIL_ON})"
+        ),
+    )
+    _add_output_flag(scan_parser)
+
+    archive_parser = subparsers.add_parser(
+        "archive",
+        help="inspect archive contents safely",
+        description=(
+            "Metadata-only inspection of ZIP and TAR archives. Entries are "
+            "never extracted, executed, decompressed, or followed."
+        ),
+    )
+    archive_subparsers = archive_parser.add_subparsers(
+        dest="archive_command", metavar="command", required=True
+    )
+    inspect_parser = archive_subparsers.add_parser(
+        "inspect",
+        help="list archive entries and suspicious indicators",
+        description=(
+            "List ZIP or TAR entry metadata and flag indicators such as "
+            "absolute paths, traversal components, duplicate names, and "
+            "extreme compression ratios. Indicators are observations, not "
+            "proof of malicious intent."
+        ),
+    )
+    inspect_parser.add_argument(
+        "path",
+        type=Path,
+        metavar="ARCHIVE",
+        help="ZIP or TAR archive to inspect",
+    )
+    inspect_parser.add_argument(
+        "--max-entries",
+        type=int,
+        default=archive_inspect.DEFAULT_MAX_ENTRIES,
+        metavar="N",
+        help=f"stop listing after N entries (default {archive_inspect.DEFAULT_MAX_ENTRIES})",
+    )
+    inspect_parser.add_argument(
+        "--max-total-size",
+        type=int,
+        default=archive_inspect.DEFAULT_MAX_TOTAL_SIZE,
+        metavar="BYTES",
+        help=f"stop listing after total declared size exceeds BYTES (default {archive_inspect.DEFAULT_MAX_TOTAL_SIZE})",
+    )
+    inspect_parser.add_argument(
+        "--max-entry-size",
+        type=int,
+        default=archive_inspect.DEFAULT_MAX_ENTRY_SIZE,
+        metavar="BYTES",
+        help=f"flag entries whose declared size exceeds BYTES (default {archive_inspect.DEFAULT_MAX_ENTRY_SIZE})",
+    )
+    _add_output_flag(inspect_parser)
+
+    return parser
+
+
+def _resolve_verbosity(verbose: int, config: Config | None) -> int:
+    if verbose > 0:
+        return verbose
+    if config is not None and config.log_level == "info":
+        return 1
+    if config is not None and config.log_level == "debug":
+        return 2
+    return 0
+
+
+def _resolve_output_format(raw: str | None, config: Config | None) -> str:
+    candidate = raw if raw else (config.output_format if config else TERMINAL)
+    try:
+        return normalize_format(candidate)
+    except ValueError as exc:
+        raise UsageError(str(exc)) from None
+
+
+def _make_check(name: str, ok: bool, detail: str) -> dict[str, object]:
+    return {"name": name, "ok": ok, "detail": detail}
+
+
+def _catalog_is_valid() -> bool:
+    categories = catalog.categories()
+    if len(categories) != EXPECTED_CATEGORY_COUNT:
+        return False
+    if not all(category.commands for category in categories):
+        return False
+    return len(catalog.core_commands()) > 0
+
+
+def _render_doctor_text(payload: dict[str, object]) -> str:
+    lines = [heading(f"{DISPLAY_NAME} doctor"), f"version: {payload['version']}"]
+    for check in payload["checks"]:
+        marker = status_marker(bool(check["ok"]))
+        lines.append(f"  [{marker:>6}] {check['name']}: {check['detail']}")
+    result = "All checks passed." if payload["ok"] else "One or more checks failed."
+    lines.append(result)
+    return "\n".join(lines)
+
+
+def _run_doctor(args: argparse.Namespace, config_error: ConfigError | None) -> int:
+    checks = []
+    version_info = sys.version_info
+    checks.append(
+        _make_check(
+            "python_version",
+            version_info >= MINIMUM_PYTHON,
+            f"{version_info.major}.{version_info.minor}.{version_info.micro} "
+            f"(requires >= {MINIMUM_PYTHON[0]}.{MINIMUM_PYTHON[1]})",
+        )
+    )
+
+    version = get_version()
+    checks.append(_make_check("package_version", bool(version), version))
+
+    effective_config = Config()
+    if config_error is not None:
+        checks.append(_make_check("configuration", False, config_error.message))
+    else:
+        resolved = resolve_config_path(args.config)
+        if resolved.exists():
+            effective_config = load_config(args.config)
+            detail = f"loaded {resolved}"
+        else:
+            detail = f"defaults; no file at {resolved}"
+        checks.append(_make_check("configuration", True, detail))
+
+    planned = sum(
+        1
+        for category in catalog.categories()
+        for command in category.commands
+        if not command.implemented
+    )
+    checks.append(
+        _make_check(
+            "catalog",
+            _catalog_is_valid(),
+            f"{len(catalog.categories())} categories, {planned} planned commands",
+        )
+    )
+
+    ok = all(check["ok"] for check in checks)
+    payload = {"package": DISPLAY_NAME, "version": version, "ok": ok, "checks": checks}
+
+    output_format = _resolve_output_format(args.output_format, effective_config)
+    emit(payload, _render_doctor_text(payload), output_format)
+    return EXIT_OK if ok else EXIT_ERROR
+
+
+def _render_list_text() -> str:
+    lines = [heading("Implemented commands")]
+    writable = max(len(command.name) for command in catalog.core_commands())
+    for command in catalog.core_commands():
+        lines.append(f"  {command.name:<{writable}}  {command.summary}")
+
+    lines.append("")
+    lines.append(heading("Toolkit categories"))
+    for category in catalog.categories():
+        implemented = any(command.implemented for command in category.commands)
+        status = "implemented" if implemented else "planned"
+        lines.append(f"{category.title} ({category.key}) [{status}]")
+        lines.append(f"  {category.description}")
+        width = max(len(command.name) for command in category.commands)
+        for command in category.commands:
+            marker = "implemented" if command.implemented else "planned"
+            lines.append(f"    {command.name:<{width}}  {command.summary} [{marker}]")
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
+def _run_list(args: argparse.Namespace, config: Config) -> int:
+    output_format = _resolve_output_format(args.output_format, config)
+    payload = {
+        "core": [
+            {
+                "name": command.name,
+                "summary": command.summary,
+                "implemented": command.implemented,
+            }
+            for command in catalog.core_commands()
+        ],
+        "categories": [
+            {
+                "key": category.key,
+                "title": category.title,
+                "description": category.description,
+                "commands": [
+                    {
+                        "name": command.name,
+                        "summary": command.summary,
+                        "implemented": command.implemented,
+                    }
+                    for command in category.commands
+                ],
+            }
+            for category in catalog.categories()
+        ],
+    }
+    emit(payload, _render_list_text(), output_format)
+    return EXIT_OK
+
+
+def _display(value: object) -> str:
+    """Render a value for text output, marking unavailable data explicitly."""
+    return "unavailable" if value is None else str(value)
+
+
+def _emit(payload: dict[str, object], text: str, output_format: str) -> int:
+    """Print JSON or text output and return the success exit code."""
+    emit(payload, text, output_format)
+    return EXIT_OK
+
+
+def _render_sysinfo_text(payload: dict[str, object]) -> str:
+    os_info = payload["os"]
+    os_parts = [_display(os_info["system"])]
+    if os_info["release"]:
+        os_parts.append(str(os_info["release"]))
+    if os_info["version"]:
+        os_parts.append(str(os_info["version"]))
+    rows = [
+        ("hostname", _display(payload["hostname"])),
+        ("os", " ".join(os_parts)),
+        ("machine", _display(os_info["machine"])),
+        ("python version", _display(payload["python"]["version"])),
+        ("uptime", linux_sysinfo.format_uptime(payload["uptime_seconds"])),
+    ]
+    return format_kv(rows)
+
+
+def _render_disk_text(payload: dict[str, object]) -> str:
+    entries = payload["mounts"]
+    if not entries:
+        return "No filesystem usage data available."
+    rows = []
+    failures = []
+    for entry in entries:
+        if entry["error"] is not None:
+            failures.append(f"{entry['mountpoint']}: {entry['error']}")
+        percent = (
+            "-"
+            if entry["used_percent"] is None
+            else f"{entry['used_percent']:.1f}%"
+        )
+        rows.append(
+            (
+                _display(entry["source"]),
+                str(entry["mountpoint"]),
+                human_size(entry["total"]),
+                human_size(entry["used"]),
+                human_size(entry["available"]),
+                percent,
+            )
+        )
+    headers = ("Filesystem", "Mount point", "Size", "Used", "Avail", "Use%")
+    lines = [format_table(headers, rows)]
+    if failures:
+        lines.append("")
+        lines.append("The following mount points could not be read:")
+        lines.extend(f"  {failure}" for failure in failures)
+    return "\n".join(lines)
+
+
+def _render_listening_text(payload: dict[str, object]) -> str:
+    if not payload["ok"]:
+        return f"error: {payload['error']}"
+    sockets = payload["sockets"]
+    if not sockets:
+        return "No locally listening TCP or UDP sockets found."
+    rows = []
+    for entry in sockets:
+        local = entry["local"]
+        process = entry["process"]
+        process_text = (
+            f"{process['name']} ({process['pid']})"
+            if process is not None
+            else "unavailable"
+        )
+        rows.append(
+            (
+                str(entry["protocol"]),
+                str(local["address"]),
+                _display(local["port"]),
+                process_text,
+            )
+        )
+    return format_table(("Protocol", "Local address", "Port", "Process"), rows)
+
+
+def _run_sysinfo(args: argparse.Namespace, output_format: str) -> int:
+    payload = linux_sysinfo.collect()
+    return _emit(payload, _render_sysinfo_text(payload), output_format)
+
+
+def _run_disk(args: argparse.Namespace, output_format: str) -> int:
+    payload = {
+        "mounts": linux_disk.collect(
+            include_all=args.all_fs,
+            requested=args.mounted_paths,
+        )
+    }
+    return _emit(payload, _render_disk_text(payload), output_format)
+
+
+def _run_listening(args: argparse.Namespace, output_format: str) -> int:
+    payload = linux_listening.collect()
+    if not payload["ok"]:
+        get_logger().warning("socket collection failed: %s", payload["error"])
+    _emit(payload, _render_listening_text(payload), output_format)
+    return EXIT_OK if payload["ok"] else EXIT_ERROR
+
+
+def _run_linux(args: argparse.Namespace, config: Config) -> int:
+    output_format = _resolve_output_format(args.output_format, config)
+    if args.linux_command == "sysinfo":
+        return _run_sysinfo(args, output_format)
+    if args.linux_command == "disk":
+        return _run_disk(args, output_format)
+    if args.linux_command == "listening":
+        return _run_listening(args, output_format)
+    print(f"error: unknown linux command: {args.linux_command}", file=sys.stderr)
+    return EXIT_USAGE
+
+
+def _read_input(
+    args: argparse.Namespace, positional: bool, attribute: str = "hosts"
+) -> tuple[list[str], str]:
+    """Return (input lines, source label) from args, an input file, or stdin."""
+    items = getattr(args, attribute, [])
+    if positional and items and args.input is not None:
+        raise UsageError(
+            f"provide {attribute} as arguments or via --input, not both"
+        )
+    if args.input is not None:
+        return read_lines(read_file_text(args.input)), "file"
+    if positional and items:
+        return list(items), "args"
+    return read_lines(sys.stdin.read()), "stdin"
+
+
+def _read_input_text(args: argparse.Namespace, attribute: str) -> tuple[str, str]:
+    """Return (input text, source label) from args, an input file, or stdin."""
+    items = getattr(args, attribute, [])
+    if items and args.input is not None:
+        raise UsageError(
+            f"provide {attribute} as arguments or via --input, not both"
+        )
+    if args.input is not None:
+        return read_file_text(args.input), "file"
+    if items:
+        return "\n".join(items), "args"
+    return sys.stdin.read(), "stdin"
+
+
+def _render_scope_text(payload: dict[str, object]) -> str:
+    lines = []
+    in_scope = payload["in_scope"]
+    out_of_scope = payload["out_of_scope"]
+    if in_scope:
+        lines.append(style(f"In scope ({len(in_scope)}):", "strong"))
+        lines.extend(f"  {hostname}" for hostname in in_scope)
+    if out_of_scope:
+        lines.append(style(f"Out of scope ({len(out_of_scope)}):", "strong"))
+        lines.extend(f"  {hostname}" for hostname in out_of_scope)
+    if not in_scope and not out_of_scope:
+        lines.append("No hostnames matched the scope.")
+    return "\n".join(lines)
+
+
+def _render_dns_text(payload: dict[str, object]) -> str:
+    results = payload["results"]
+    if not results:
+        return "No hostnames to resolve."
+    rows = []
+    for result in results:
+        status = str(result["status"])
+        detail = result["detail"]
+        if status == STATUS_RESOLVED:
+            detail = ", ".join(str(address) for address in result["addresses"])
+        rows.append((str(result["hostname"]), status, str(detail or "-")))
+    lines = [format_table(("Hostname", "Status", "Detail"), rows)]
+    counts = payload["counts"]
+    summary = ", ".join(
+        f"{status}: {counts[status]}"
+        for status in STATUS_ORDER
+        if counts[str(status)]
+    )
+    lines.append(f"total: {payload['total']} ({summary})")
+    return "\n".join(lines)
+
+
+def _run_recon_normalize(args: argparse.Namespace, output_format: str) -> int:
+    hostnames, source = _read_input(args, positional=False)
+    payload = recon_normalize.collect(hostnames, source)
+    if output_format == JSON:
+        return _emit(payload, "", output_format)
+    for entry in payload["invalid"]:
+        get_logger().warning("%s: %s", entry["input"], entry["reason"])
+    return _emit(payload, "\n".join(payload["canonical"]), output_format)
+
+
+def _run_recon_scope(args: argparse.Namespace, output_format: str) -> int:
+    scope = recon_scope.read_scope(args.scope)
+    hostnames, source = _read_input(args, positional=False)
+    payload = recon_scope.collect(scope, hostnames, source)
+    payload = {"scope": list(scope.rules), **payload}
+    if output_format == JSON:
+        return _emit(payload, "", output_format)
+    for entry in payload["invalid"]:
+        get_logger().warning("%s: %s", entry["input"], entry["reason"])
+    return _emit(payload, _render_scope_text(payload), output_format)
+
+
+def _run_recon_dns(args: argparse.Namespace, output_format: str) -> int:
+    timeout = args.timeout
+    if timeout <= 0 or timeout > MAX_TIMEOUT:
+        raise UsageError(
+            f"timeout must be greater than 0 and at most {MAX_TIMEOUT:g} seconds"
+        )
+    scope = recon_scope.read_scope(args.scope)
+    hostnames, source = _read_input(args, positional=True)
+    payload = recon_resolve.collect(hostnames, timeout, scope)
+    payload["source"] = source
+    payload["scope"] = list(scope.rules)
+    payload["timeout"] = timeout
+    return _emit(payload, _render_dns_text(payload), output_format)
+
+
+def _render_http_text(payload: dict[str, object]) -> str:
+    results = payload["results"]
+    if not results:
+        return "No targets to probe."
+    rows = []
+    header_lines = []
+    for result in results:
+        status = str(result["status"])
+        http_status = _display(result["http_status"])
+        duration = result["duration"]
+        duration_text = "-" if duration is None else f"{float(duration):.3f}s"
+        redirect = "-"
+        redirect_to = result["redirect_to"]
+        if redirect_to:
+            in_scope = result["redirect_in_scope"]
+            label = "?" if in_scope is None else ("yes" if in_scope else "no")
+            redirect = f"{redirect_to} (in scope: {label})"
+        target = _display(result["url"] or result["input"])
+        rows.append((target, status, http_status, duration_text, redirect))
+        for key, value in sorted(result["headers"].items()):
+            header_lines.append(f"  {target}: {key}: {value}")
+    lines = [format_table(("Target", "Status", "HTTP", "Time", "Redirect"), rows)]
+    if header_lines:
+        lines.append("")
+        lines.extend(header_lines)
+    counts = payload["counts"]
+    summary = ", ".join(
+        f"{status}: {counts[status]}"
+        for status in HTTP_STATUS_ORDER
+        if counts[status]
+    )
+    lines.append(f"total: {payload['total']} ({summary})")
+    return "\n".join(lines)
+
+
+def _run_recon_http(args: argparse.Namespace, output_format: str) -> int:
+    timeout = args.timeout
+    if timeout <= 0 or timeout > HTTP_MAX_TIMEOUT:
+        raise UsageError(
+            f"timeout must be greater than 0 and at most {HTTP_MAX_TIMEOUT:g} seconds"
+        )
+    limit = args.limit
+    if limit <= 0 or limit > HTTP_MAX_LIMIT:
+        raise UsageError(
+            f"limit must be at least 1 and at most {HTTP_MAX_LIMIT}"
+        )
+    delay = args.delay
+    if delay < 0 or delay > HTTP_MAX_DELAY:
+        raise UsageError(
+            f"delay must be at least 0 and at most {HTTP_MAX_DELAY:g} seconds"
+        )
+    scope = recon_scope.read_scope(args.scope)
+    targets, source = _read_input(args, positional=True, attribute="targets")
+    payload = recon_http.collect(
+        targets,
+        scope,
+        schemes=list(args.schemes or ("https",)),
+        timeout=timeout,
+        limit=limit,
+        delay=delay,
+    )
+    payload["source"] = source
+    payload["scope"] = list(scope.rules)
+    return _emit(payload, _render_http_text(payload), output_format)
+
+
+def _run_recon_urls(args: argparse.Namespace, output_format: str) -> int:
+    urls, source = _read_input(args, positional=False, attribute="urls")
+    payload = recon_urls.collect(
+        urls,
+        source,
+        hosts=args.filter_hosts,
+        extensions=args.filter_extensions,
+        with_query=args.with_query,
+    )
+    if output_format == JSON:
+        return _emit(payload, "", output_format)
+    for entry in payload["invalid"]:
+        get_logger().warning("%s: %s", entry["input"], entry["reason"])
+    return _emit(payload, "\n".join(payload["urls"]), output_format)
+
+
+def _render_js_text(payload: dict[str, object]) -> str:
+    sections = []
+    urls = payload["urls"]
+    paths = payload["paths"]
+    endpoints = payload["endpoints"]
+    if urls:
+        sections.append(
+            style(f"URLs ({len(urls)}):", "strong")
+            + "\n"
+            + "\n".join(f"  {u}" for u in urls)
+        )
+    if paths:
+        sections.append(
+            style(f"Root-relative paths ({len(paths)}):", "strong")
+            + "\n"
+            + "\n".join(f"  {p}" for p in paths)
+        )
+    if endpoints:
+        sections.append(
+            style(f"API endpoint candidates ({len(endpoints)}):", "strong")
+            + "\n"
+            + "\n".join(f"  {e}" for e in endpoints)
+        )
+    if not sections:
+        return "No candidates found."
+    return "\n\n".join(sections)
+
+
+def _run_recon_js(args: argparse.Namespace, output_format: str) -> int:
+    payload = recon_js.collect(args.paths)
+    return _emit(payload, _render_js_text(payload), output_format)
+
+
+def _render_urlparts_text(payload: dict[str, object]) -> str:
+    sections = []
+    for entry in payload["results"]:
+        if not entry["valid"]:
+            sections.append(f"{entry['input']}\n  error: {entry['error']}")
+            continue
+        rows = [
+            ("scheme", str(entry["scheme"])),
+            ("hostname", str(entry["hostname"])),
+            ("port", f"{entry['port']} {'(default)' if entry['default_port'] else ''}".strip()),
+            ("path", str(entry["path"])),
+            ("path depth", str(entry["path_depth"])),
+            ("query", str(entry["query"]) or "(none)"),
+            ("fragment", str(entry["fragment"]) or "(none)"),
+        ]
+        block = [style(str(entry["input"]), "info"), format_kv(rows)]
+        params = entry["params"]
+        if params:
+            block.append(f"  parameters ({len(params)}):")
+            block.extend(
+                f"    {param['name']}={param['value']}" for param in params
+            )
+        sections.append("\n".join(block))
+    return "\n\n".join(sections)
+
+
+def _run_recon_urlparts(args: argparse.Namespace, output_format: str) -> int:
+    urls, source = _read_input(args, positional=True, attribute="urls")
+    payload = recon_urlparts.collect(urls, source)
+    if output_format == JSON:
+        return _emit(payload, "", output_format)
+    for entry in payload["results"]:
+        if not entry["valid"]:
+            get_logger().warning("%s: %s", entry["input"], entry["error"])
+    return _emit(payload, _render_urlparts_text(payload), output_format)
+
+
+def _render_headers_text(payload: dict[str, object]) -> str:
+    lines = []
+    status_line = payload["status_line"]
+    if status_line:
+        lines.append(f"status line: {status_line}")
+    headers = payload["headers"]
+    if headers:
+        rows = [
+            (
+                str(header["name"]),
+                str(header["value"]),
+            )
+            for header in headers
+        ]
+        lines.append(format_table(("Header", "Value"), rows))
+    lines.append(f"total: {payload['count']} header(s)")
+    for entry in payload["invalid"]:
+        get_logger().warning("invalid header line: %s", entry["line"])
+    return "\n".join(lines)
+
+
+def _run_recon_headers(args: argparse.Namespace, output_format: str) -> int:
+    text, source = _read_input_text(args, attribute="block")
+    payload = recon_headers.collect(text, source)
+    return _emit(payload, _render_headers_text(payload), output_format)
+
+
+def _redact_cookie_values(payload: dict[str, object]) -> dict[str, object]:
+    """Return a copy with cookie values masked unless --show-values is used."""
+    cookies = [
+        {**cookie, "value": "<redacted>"}
+        for cookie in payload["cookies"]
+        if isinstance(cookie, dict)
+    ]
+    return {**payload, "cookies": cookies, "redacted": True}
+
+
+def _render_cookies_text(payload: dict[str, object]) -> str:
+    cookies = payload["cookies"]
+    if not cookies:
+        return "No cookies found."
+    rows = []
+    for cookie in cookies:
+        attributes = ", ".join(
+            f"{attribute['name']}={attribute['value']}"
+            if attribute["value"] is not None
+            else str(attribute["name"])
+            for attribute in cookie.get("attributes", [])
+        )
+        rows.append(
+            (
+                str(cookie.get("kind", "cookie")),
+                str(cookie["name"]),
+                str(cookie["value"]),
+                attributes or "-",
+            )
+        )
+    lines = [format_table(("Kind", "Name", "Value", "Attributes"), rows)]
+    if payload.get("redacted"):
+        lines.append(dim("cookie values redacted (use --show-values to display)"))
+    lines.append(f"total: {payload['count']} cookie(s)")
+    for entry in payload["errors"]:
+        get_logger().warning("invalid cookie line: %s", entry["line"])
+    return "\n".join(lines)
+
+
+def _run_recon_cookies(args: argparse.Namespace, output_format: str) -> int:
+    text, source = _read_input_text(args, attribute="block")
+    payload = recon_cookies.collect(text, source)
+    if not getattr(args, "show_values", False):
+        payload = _redact_cookie_values(payload)
+    return _emit(payload, _render_cookies_text(payload), output_format)
+
+
+def _render_indicators_text(payload: dict[str, object]) -> str:
+    sections = []
+    for key, label in (
+        ("ipv4", "IPv4 addresses"),
+        ("domains", "Domains"),
+        ("urls", "URLs"),
+        ("emails", "Email addresses"),
+    ):
+        values = payload["indicators"][key]
+        if not values:
+            continue
+        sections.append(
+            style(f"{label} ({len(values)}):", "strong")
+            + "\n"
+            + "\n".join(f"  {value}" for value in values)
+        )
+    if not sections:
+        return "No indicators found."
+    return "\n\n".join(sections)
+
+
+def _run_recon_indicators(args: argparse.Namespace, output_format: str) -> int:
+    text, source = _read_input_text(args, attribute="texts")
+    payload = recon_indicators.collect(text, source)
+    return _emit(payload, _render_indicators_text(payload), output_format)
+
+
+def _run_recon(args: argparse.Namespace, config: Config) -> int:
+    output_format = _resolve_output_format(args.output_format, config)
+    if args.recon_command == "normalize":
+        return _run_recon_normalize(args, output_format)
+    if args.recon_command == "scope":
+        return _run_recon_scope(args, output_format)
+    if args.recon_command == "dns":
+        return _run_recon_dns(args, output_format)
+    if args.recon_command == "http":
+        return _run_recon_http(args, output_format)
+    if args.recon_command == "urls":
+        return _run_recon_urls(args, output_format)
+    if args.recon_command == "js":
+        return _run_recon_js(args, output_format)
+    if args.recon_command == "urlparts":
+        return _run_recon_urlparts(args, output_format)
+    if args.recon_command == "headers":
+        return _run_recon_headers(args, output_format)
+    if args.recon_command == "cookies":
+        return _run_recon_cookies(args, output_format)
+    if args.recon_command == "indicators":
+        return _run_recon_indicators(args, output_format)
+    print(f"error: unknown recon command: {args.recon_command}", file=sys.stderr)
+    return EXIT_USAGE
+
+
+def _render_ctf_hash_text(payload: dict[str, object]) -> str:
+    algorithm = payload["algorithm"]
+    lines = [
+        f"{result['digest']}  {result['input']}" for result in payload["results"]
+    ]
+    lines.append(dim(f"algorithm: {algorithm}"))
+    return "\n".join(lines)
+
+
+def _run_ctf_hash(args: argparse.Namespace, output_format: str) -> int:
+    if args.text is not None and args.files:
+        raise UsageError("use --text or file inputs, not both")
+    if args.text is not None:
+        payload = ctf_hashing.collect(args.algorithm, text=args.text)
+    elif args.files:
+        payload = ctf_hashing.collect(args.algorithm, files=args.files)
+    else:
+        data = sys.stdin.buffer.read()
+        payload = ctf_hashing.collect(args.algorithm, text=data.decode("utf-8", errors="replace"))
+    return _emit(payload, _render_ctf_hash_text(payload), output_format)
+
+
+def _render_ctf_xor_text(payload: dict[str, object]) -> str:
+    lines = []
+    for result in payload["results"]:
+        if result.get("error") is not None:
+            lines.append(f"{result['input']}\n  error: {result['error']}")
+            continue
+        output = str(result["output_hex"])
+        lines.append(output)
+        preview = str(result["output_text"])
+        if preview.isprintable() and preview:
+            lines.append(dim(f"  text: {preview}"))
+    if not lines:
+        lines.append("No data to XOR.")
+    lines.append(dim(str(payload["note"])))
+    return "\n".join(lines)
+
+
+def _run_ctf_xor(args: argparse.Namespace, output_format: str) -> int:
+    key = ctf_xor.normalize_key(args.key, bool(args.key_hex))
+    data, source = _read_input(args, positional=True, attribute="data")
+    if not data:
+        raise InputError("input is empty; provide data to XOR")
+    payload = ctf_xor.collect(data, key, hex_input=bool(args.hex_input), source=source)
+    if output_format == JSON:
+        return _emit(payload, "", output_format)
+    for result in payload["results"]:
+        if result.get("error") is not None:
+            get_logger().warning("%s: %s", result["input"], result["error"])
+    _emit(payload, _render_ctf_xor_text(payload), output_format)
+    return EXIT_OK if payload["error_count"] == 0 else EXIT_ERROR
+
+
+def _render_ctf_identify_text(payload: dict[str, object]) -> str:
+    lines = []
+    for entry in payload["results"]:
+        lines.append(style(str(entry["input"]), "info"))
+        hash_candidates = entry.get("hash_candidates")
+        encoding_candidates = entry.get("encoding_candidates")
+        if hash_candidates:
+            lines.append(f"  hash candidates: {', '.join(hash_candidates)}")
+        if encoding_candidates:
+            lines.append(f"  encoding candidates: {', '.join(encoding_candidates)}")
+        if not hash_candidates and not encoding_candidates:
+            lines.append(f"  {entry['note']}")
+        lines.append("")
+    for file_entry in payload["files"]:
+        lines.append(style(str(file_entry["path"]), "info"))
+        if file_entry["error"] is not None:
+            lines.append(f"  error: {file_entry['error']}")
+        else:
+            lines.append(
+                "  signature candidates: "
+                + ", ".join(str(candidate) for candidate in file_entry["signature_candidates"])
+            )
+            if file_entry.get("magic_hex"):
+                lines.append(f"  magic: {file_entry['magic_hex']}")
+        lines.append("")
+    lines.append(dim(str(payload["note"])))
+    return "\n".join(lines).rstrip()
+
+
+def _run_ctf_identify(args: argparse.Namespace, output_format: str) -> int:
+    if args.inputs:
+        payload = ctf_identify.collect(
+            list(args.inputs), files=list(args.files or ())
+        )
+    else:
+        text = sys.stdin.read().strip()
+        payload = ctf_identify.collect(
+            [text] if text else [], files=list(args.files or ())
+        )
+    return _emit(payload, _render_ctf_identify_text(payload), output_format)
+
+
+def _run_ctf_encode(args: argparse.Namespace, output_format: str) -> int:
+    texts, source = _read_input(args, positional=True, attribute="data")
+    payload = ctf_codecs.collect_encode(args.scheme, texts)
+    payload["source"] = source
+    if output_format == JSON:
+        return _emit(payload, "", output_format)
+    return _emit(
+        payload,
+        "\n".join(result["output"] for result in payload["results"]),
+        output_format,
+    )
+
+
+def _run_ctf_decode(args: argparse.Namespace, output_format: str) -> int:
+    texts, source = _read_input(args, positional=True, attribute="data")
+    payload = ctf_codecs.collect_decode(args.scheme, texts)
+    payload["source"] = source
+    if output_format == JSON:
+        payload = {
+            **payload,
+            "results": [
+                {key: value for key, value in result.items() if key != "decoded_bytes"}
+                for result in payload["results"]
+            ],
+        }
+        _emit(payload, "", output_format)
+    else:
+        if payload["error_count"]:
+            for error in payload["errors"]:
+                get_logger().warning("%s: %s", error["input"], error["reason"])
+        for result in payload["results"]:
+            emit_bytes(result["decoded_bytes"])
+    return EXIT_OK if payload["error_count"] == 0 else EXIT_ERROR
+
+
+def _run_ctf(args: argparse.Namespace, config: Config) -> int:
+    output_format = _resolve_output_format(args.output_format, config)
+    if args.ctf_command == "encode":
+        return _run_ctf_encode(args, output_format)
+    if args.ctf_command == "decode":
+        return _run_ctf_decode(args, output_format)
+    if args.ctf_command == "hash":
+        return _run_ctf_hash(args, output_format)
+    if args.ctf_command == "xor":
+        return _run_ctf_xor(args, output_format)
+    if args.ctf_command == "identify":
+        return _run_ctf_identify(args, output_format)
+    print(f"error: unknown ctf command: {args.ctf_command}", file=sys.stderr)
+    return EXIT_USAGE
+
+
+def _render_fs_info_text(payload: dict[str, object]) -> str:
+    blocks = []
+    for entry in payload["entries"]:
+        if entry["error"] is not None:
+            blocks.append(f"{entry['path']}\n  error: {entry['error']}")
+            continue
+        rows = [
+            ("type", str(entry["type"])),
+            ("size", human_size(entry["size"])),
+            ("mode", str(entry["mode"])),
+            ("owner", _display(entry["owner"])),
+            ("group", _display(entry["group"])),
+            ("modified", _display(entry["modified"])),
+            ("accessed", _display(entry["accessed"])),
+            ("changed", _display(entry["changed"])),
+            ("inode", str(entry["inode"])),
+            ("links", str(entry["nlink"])),
+        ]
+        if entry.get("symlink_target") is not None:
+            rows.append(("symlink target", str(entry["symlink_target"])))
+        blocks.append(
+            style(str(entry["path"]), "info") + "\n" + format_kv(rows, indent=2)
+        )
+    return "\n\n".join(blocks)
+
+
+def _run_fs_info(args: argparse.Namespace, output_format: str) -> int:
+    payload = fs_info.collect(args.paths)
+    _emit(payload, _render_fs_info_text(payload), output_format)
+    return EXIT_OK if payload["ok"] else EXIT_ERROR
+
+
+def _render_fs_type_text(payload: dict[str, object]) -> str:
+    rows = []
+    for entry in payload["entries"]:
+        if entry["error"] is not None:
+            rows.append((str(entry["path"]), "-", f"error: {entry['error']}", "-"))
+            continue
+        rows.append(
+            (
+                str(entry["path"]),
+                human_size(entry["size"]),
+                str(entry["detected"]),
+                str(entry["mime"]),
+            )
+        )
+    return format_table(("Path", "Size", "Detected", "MIME"), rows)
+
+
+def _run_fs_type(args: argparse.Namespace, output_format: str) -> int:
+    payload = fs_filetype.collect(args.paths)
+    _emit(payload, _render_fs_type_text(payload), output_format)
+    return EXIT_OK if payload["ok"] else EXIT_ERROR
+
+
+def _render_fs_tree_text(payload: dict[str, object]) -> str:
+    lines = list(payload["lines"])
+    summary = payload["summary"]
+    lines.append("")
+    lines.append(
+        style("Summary:", "strong")
+        + f" {summary['files']} file(s), {summary['directories']} dir(s), "
+        f"{summary['total_human']} total"
+    )
+    extensions = summary["extensions"]
+    if extensions:
+        breakdown = ", ".join(
+            f"{name}: {count}" for name, count in extensions.items()
+        )
+        lines.append(f"  extensions: {breakdown}")
+    if payload["truncated"]:
+        limits = payload["limits"]
+        lines.append(
+            dim(
+                f"  truncated at entry limit {limits['max_entries']} "
+                f"(depth limit {limits['max_depth']})"
+            )
+        )
+    for error in payload["errors"]:
+        lines.append(dim(f"  {error}"))
+    return "\n".join(lines)
+
+
+def _run_fs_tree(args: argparse.Namespace, output_format: str) -> int:
+    payload = fs_tree.collect(
+        args.path,
+        max_depth=args.max_depth,
+        max_entries=args.max_entries,
+    )
+    return _emit(payload, _render_fs_tree_text(payload), output_format)
+
+
+def _run_fs(args: argparse.Namespace, config: Config) -> int:
+    output_format = _resolve_output_format(args.output_format, config)
+    if args.fs_command == "info":
+        return _run_fs_info(args, output_format)
+    if args.fs_command == "type":
+        return _run_fs_type(args, output_format)
+    if args.fs_command == "tree":
+        return _run_fs_tree(args, output_format)
+    print(f"error: unknown fs command: {args.fs_command}", file=sys.stderr)
+    return EXIT_USAGE
+
+
+def _render_hexdump_text(payload: dict[str, object]) -> str:
+    lines = [
+        f"{line['offset']:08x}  {line['hex']}  |{line['ascii']}|"
+        for line in payload["lines"]
+    ]
+    if payload.get("note"):
+        lines.append(dim(str(payload["note"])))
+    return "\n".join(lines)
+
+
+def _run_forensics_hexdump(args: argparse.Namespace, output_format: str) -> int:
+    payload = forensics_hexdump.collect(args.path, offset=args.offset, length=args.length)
+    return _emit(payload, _render_hexdump_text(payload), output_format)
+
+
+def _render_strings_text(payload: dict[str, object]) -> str:
+    lines = [
+        f"{entry['offset']:<8}  {entry['value']}" for entry in payload["strings"]
+    ]
+    if payload["truncated"]:
+        lines.append(dim(f"truncated at {len(payload['strings'])} strings"))
+    if not lines:
+        return "No strings found."
+    return "\n".join(lines)
+
+
+def _run_forensics_strings(args: argparse.Namespace, output_format: str) -> int:
+    payload = forensics_strings.collect(
+        args.path,
+        min_length=args.min_length,
+        max_strings=args.max_strings,
+    )
+    return _emit(payload, _render_strings_text(payload), output_format)
+
+
+def _render_entropy_text(payload: dict[str, object]) -> str:
+    rows = [
+        (
+            str(result["path"]),
+            human_size(result["bytes"]),
+            f"{result['entropy']:.3f}",
+            str(result["assessment"]),
+        )
+        for result in payload["results"]
+    ]
+    lines = [format_table(("Path", "Size", "Entropy", "Assessment"), rows)]
+    lines.append(dim(str(payload["note"])))
+    return "\n".join(lines)
+
+
+def _run_forensics_entropy(args: argparse.Namespace, output_format: str) -> int:
+    payload = forensics_entropy.collect(args.paths)
+    _emit(payload, _render_entropy_text(payload), output_format)
+    return EXIT_OK if payload["ok"] else EXIT_ERROR
+
+
+def _run_forensics(args: argparse.Namespace, config: Config) -> int:
+    output_format = _resolve_output_format(args.output_format, config)
+    if args.forensics_command == "hexdump":
+        return _run_forensics_hexdump(args, output_format)
+    if args.forensics_command == "strings":
+        return _run_forensics_strings(args, output_format)
+    if args.forensics_command == "entropy":
+        return _run_forensics_entropy(args, output_format)
+    print(f"error: unknown forensics command: {args.forensics_command}", file=sys.stderr)
+    return EXIT_USAGE
+
+
+def _render_secrets_scan_text(payload: dict) -> str:
+    lines: list[str] = []
+    for entry in payload["findings"]:
+        lines.append(
+            f"{entry['path']}:{entry['line']}  "
+            f"{entry['severity']}  {entry['rule']}  ({entry['category']})"
+        )
+        lines.append(f"    {entry['description']}")
+        lines.append(f"    {entry['snippet']}")
+        lines.append("")
+    if not payload["findings"]:
+        lines.append("No findings.")
+    lines.append(
+        f"files scanned: {payload['files_scanned']}, "
+        f"findings: {payload['finding_count']} "
+        f"(shown {len(payload['findings'])}, confirmed {payload['confirmed_count']}, "
+        f"candidates {payload['candidate_count']})"
+    )
+    if payload["filtered_count"]:
+        lines.append(
+            dim(f"findings hidden by --min-severity: {payload['filtered_count']}")
+        )
+    if payload["errors"]:
+        lines.append(dim(f"files with read errors: {payload['error_count']}"))
+    if payload["truncated"]:
+        lines.append(
+            dim(f"stopped early at {payload['limits']['max_results']} findings")
+        )
+    lines.append(dim(str(payload["note"])))
+    return "\n".join(lines).rstrip()
+
+
+def _run_secrets_scan(args: argparse.Namespace, output_format: str) -> int:
+    payload = secrets_scan.collect(
+        args.target,
+        excludes=tuple(args.excludes or ()),
+        max_size=args.max_size,
+        max_results=args.max_results,
+        min_severity=args.min_severity,
+        fail_on=args.fail_on,
+    )
+    for error in payload["errors"]:
+        get_logger().warning(
+            "unable to scan %s: %s", error["path"], error["message"]
+        )
+    _emit(payload, _render_secrets_scan_text(payload), output_format)
+    return EXIT_FINDINGS if payload["failed"] else EXIT_OK
+
+
+def _run_secrets(args: argparse.Namespace, config: Config) -> int:
+    output_format = _resolve_output_format(args.output_format, config)
+    if args.secrets_command == "scan":
+        return _run_secrets_scan(args, output_format)
+    print(f"error: unknown secrets command: {args.secrets_command}", file=sys.stderr)
+    return EXIT_USAGE
+
+
+def _render_archive_inspect_text(payload: dict) -> str:
+    lines: list[str] = []
+    lines.append(style(f"Archive: {payload['path']}", "info"))
+    ratio = payload["overall_ratio"]
+    rows = [
+        ("format", payload["format"]),
+        ("compression", payload["compression"]),
+        (
+            "entries",
+            f"{payload['entry_count']} "
+            f"({payload['file_count']} files, {payload['directory_count']} dirs, "
+            f"{payload['link_count']} links, {payload['special_count']} special)",
+        ),
+        ("total declared size", human_size(payload["total_declared_size"])),
+        ("archive size", human_size(payload["archive_size"])),
+        ("overall ratio", f"{ratio:.2f}" if ratio is not None else "n/a"),
+    ]
+    lines.append(format_kv(rows))
+    if payload["truncated"]:
+        lines.append(dim(f"stopped early: limits {payload['limits']}"))
+    if payload["issues"]:
+        lines.append(heading("Suspicious indicators"))
+        for issue in payload["issues"]:
+            lines.append(f"  {issue['issue']}: {issue['name']} ({issue['detail']})")
+    lines.append("")
+    rows = [
+        [
+            entry["name"],
+            entry["type"],
+            human_size(entry["size"]),
+            f"{entry['ratio']:.2f}" if entry["ratio"] is not None else "-",
+            ",".join(entry["flags"]) if entry["flags"] else "-",
+        ]
+        for entry in payload["entries"]
+    ]
+    if rows:
+        lines.append(format_table(["Name", "Type", "Size", "Ratio", "Flags"], rows))
+    else:
+        lines.append("(no entries)")
+    lines.append("")
+    lines.append(dim(str(payload["note"])))
+    return "\n".join(lines).rstrip()
+
+
+def _run_archive_inspect(args: argparse.Namespace, output_format: str) -> int:
+    payload = archive_inspect.collect(
+        args.path,
+        max_entries=args.max_entries,
+        max_total_size=args.max_total_size,
+        max_entry_size=args.max_entry_size,
+    )
+    _emit(payload, _render_archive_inspect_text(payload), output_format)
+    return EXIT_OK
+
+
+def _run_archive(args: argparse.Namespace, config: Config) -> int:
+    output_format = _resolve_output_format(args.output_format, config)
+    if args.archive_command == "inspect":
+        return _run_archive_inspect(args, output_format)
+    print(f"error: unknown archive command: {args.archive_command}", file=sys.stderr)
+    return EXIT_USAGE
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the CLI and return a process exit code."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    config: Config | None = None
+    config_error: ConfigError | None = None
+    try:
+        config = load_config(args.config)
+    except ConfigError as exc:
+        if args.command != "doctor":
+            print(f"error: {exc.message}", file=sys.stderr)
+            return exc.exit_code
+        config_error = exc
+
+    configure_logging(_resolve_verbosity(args.verbose, config))
+    if args.no_color:
+        set_color_enabled(False)
+
+    output_format = TERMINAL
+    if args.command != "doctor":
+        try:
+            output_format = _resolve_output_format(args.output_format, config)
+        except UsageError as exc:
+            print(f"error: {exc.message}", file=sys.stderr)
+            return exc.exit_code
+
+    try:
+        if args.command == "doctor":
+            return _run_doctor(args, config_error)
+        if args.command == "list":
+            if config is None:
+                print("error: configuration could not be loaded", file=sys.stderr)
+                return EXIT_CONFIG
+            return _run_list(args, config)
+        if args.command == "linux":
+            if config is None:
+                print("error: configuration could not be loaded", file=sys.stderr)
+                return EXIT_CONFIG
+            return _run_linux(args, config)
+        if args.command == "recon":
+            if config is None:
+                print("error: configuration could not be loaded", file=sys.stderr)
+                return EXIT_CONFIG
+            return _run_recon(args, config)
+        if args.command == "ctf":
+            if config is None:
+                print("error: configuration could not be loaded", file=sys.stderr)
+                return EXIT_CONFIG
+            return _run_ctf(args, config)
+        if args.command == "fs":
+            if config is None:
+                print("error: configuration could not be loaded", file=sys.stderr)
+                return EXIT_CONFIG
+            return _run_fs(args, config)
+        if args.command == "forensics":
+            if config is None:
+                print("error: configuration could not be loaded", file=sys.stderr)
+                return EXIT_CONFIG
+            return _run_forensics(args, config)
+        if args.command == "secrets":
+            if config is None:
+                print("error: configuration could not be loaded", file=sys.stderr)
+                return EXIT_CONFIG
+            return _run_secrets(args, config)
+        if args.command == "archive":
+            if config is None:
+                print("error: configuration could not be loaded", file=sys.stderr)
+                return EXIT_CONFIG
+            return _run_archive(args, config)
+        print(f"error: unknown command: {args.command}", file=sys.stderr)
+        return EXIT_USAGE
+    except ArsenalError as exc:
+        emit_error(exc.message, output_format, _ERROR_TYPES.get(type(exc), "error"))
+        return exc.exit_code
+    except KeyboardInterrupt:
+        print("aborted", file=sys.stderr)
+        return 130

@@ -1,0 +1,1 @@
+"""Everyday Linux utilities (read-only system inspection)."""
