@@ -78,11 +78,13 @@ from arsenal.recon.resolve import (
     STATUS_RESOLVED,
 )
 from arsenal.version import get_version
+from arsenal.web import http_security
+from arsenal.web import tls as tls_inspect
 
 DISPLAY_NAME = "Arsenal"
 PACKAGE_NAME = "arsenal"
 MINIMUM_PYTHON = (3, 11)
-EXPECTED_CATEGORY_COUNT = 7
+EXPECTED_CATEGORY_COUNT = 9
 
 _ERROR_TYPES = {
     UsageError: "usage",
@@ -1009,6 +1011,118 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_output_flag(inspect_parser)
+
+    http_parser = subparsers.add_parser(
+        "http",
+        help="HTTP security analysis",
+        description=(
+            "Read-only analysis of HTTP response security: security headers, "
+            "cookie attributes, information disclosure, and redirect behaviour."
+        ),
+    )
+    http_subparsers = http_parser.add_subparsers(
+        dest="http_command", metavar="command", required=True
+    )
+    security_parser = http_subparsers.add_parser(
+        "security",
+        help="analyze HTTP response security",
+        description=(
+            "Fetch one URL read-only and report security header, cookie, "
+            "disclosure, and redirect findings. Missing headers are "
+            "indicators, not proof of a vulnerability."
+        ),
+    )
+    security_parser.add_argument(
+        "url",
+        metavar="URL",
+        help="HTTP(S) URL to analyze",
+    )
+    security_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=http_security.DEFAULT_TIMEOUT,
+        metavar="SECONDS",
+        help=(
+            f"per-request timeout "
+            f"(default {http_security.DEFAULT_TIMEOUT:g}, "
+            f"max {http_security.MAX_TIMEOUT:g})"
+        ),
+    )
+    security_parser.add_argument(
+        "--max-redirects",
+        type=int,
+        default=http_security.DEFAULT_MAX_REDIRECTS,
+        metavar="N",
+        help=(
+            f"maximum redirects to follow "
+            f"(default {http_security.DEFAULT_MAX_REDIRECTS}, "
+            f"max {http_security.MAX_MAX_REDIRECTS})"
+        ),
+    )
+    security_parser.add_argument(
+        "--max-size",
+        type=int,
+        default=http_security.DEFAULT_MAX_SIZE,
+        metavar="BYTES",
+        help=(
+            f"maximum response body bytes to read "
+            f"(default {http_security.DEFAULT_MAX_SIZE}, "
+            f"max {http_security.MAX_MAX_SIZE})"
+        ),
+    )
+    security_parser.add_argument(
+        "--follow-cross-host",
+        action="store_true",
+        help=(
+            "explicitly authorize following redirects to other hosts "
+            "(off by default)"
+        ),
+    )
+    _add_output_flag(security_parser)
+
+    tls_parser = subparsers.add_parser(
+        "tls",
+        help="TLS certificate inspection",
+        description=(
+            "Read-only inspection of a host's TLS certificate, negotiated "
+            "protocol, and verification status."
+        ),
+    )
+    tls_subparsers = tls_parser.add_subparsers(
+        dest="tls_command", metavar="command", required=True
+    )
+    tls_inspect_parser = tls_subparsers.add_parser(
+        "inspect",
+        help="inspect a TLS certificate",
+        description=(
+            "Connect to a host, verify its certificate by default, and report "
+            "certificate details and any validation failures."
+        ),
+    )
+    tls_inspect_parser.add_argument(
+        "hostname",
+        metavar="HOSTNAME",
+        help="hostname to inspect (an IP address is not accepted)",
+    )
+    tls_inspect_parser.add_argument(
+        "--port",
+        type=int,
+        default=tls_inspect.DEFAULT_PORT,
+        metavar="PORT",
+        help=f"TLS port (default {tls_inspect.DEFAULT_PORT})",
+    )
+    tls_inspect_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=tls_inspect.DEFAULT_TIMEOUT,
+        metavar="SECONDS",
+        help=(
+            f"connection timeout "
+            f"(default {tls_inspect.DEFAULT_TIMEOUT:g}, "
+            f"max {tls_inspect.MAX_TIMEOUT:g})"
+        ),
+    )
+    _add_output_flag(tls_inspect_parser)
 
     return parser
 
@@ -2178,6 +2292,160 @@ def _run_archive(args: argparse.Namespace, config: Config) -> int:
     return EXIT_USAGE
 
 
+def _render_http_security_text(payload: dict) -> str:
+    lines: list[str] = []
+    target = str(payload["final_url"] or payload["url"])
+    lines.append(style(f"Target: {target}", "info"))
+    lines.append(
+        format_kv(
+            [
+                ("status", _display(payload["status"])),
+                ("scheme", _display(payload["final_scheme"] or payload["scheme"])),
+                ("redirects", str(payload["redirect_count"])),
+                ("assessment", str(payload["assessment"])),
+            ]
+        )
+    )
+    findings = payload["findings"]
+    if findings:
+        lines.append("")
+        lines.append(heading("Findings"))
+        for finding in findings:
+            lines.append(
+                f"  [{str(finding['severity']).upper()}] {finding['title']} "
+                f"({finding['confidence']})"
+            )
+            lines.append(f"         {finding['detail']}")
+            lines.append(f"         fix: {finding['remediation']}")
+    else:
+        lines.append("")
+        lines.append("No findings from the observed response.")
+    lines.append("")
+    lines.append(dim(str(payload["note"])))
+    return "\n".join(lines).rstrip()
+
+
+def _run_http_security(args: argparse.Namespace, output_format: str) -> int:
+    timeout = args.timeout
+    if timeout <= 0 or timeout > http_security.MAX_TIMEOUT:
+        raise UsageError(
+            f"timeout must be greater than 0 and at most "
+            f"{http_security.MAX_TIMEOUT:g} seconds"
+        )
+    max_redirects = args.max_redirects
+    if max_redirects < 0 or max_redirects > http_security.MAX_MAX_REDIRECTS:
+        raise UsageError(
+            f"max-redirects must be at least 0 and at most "
+            f"{http_security.MAX_MAX_REDIRECTS}"
+        )
+    max_size = args.max_size
+    if max_size <= 0 or max_size > http_security.MAX_MAX_SIZE:
+        raise UsageError(
+            f"max-size must be at least 1 and at most "
+            f"{http_security.MAX_MAX_SIZE} bytes"
+        )
+    payload = http_security.analyze(
+        args.url,
+        timeout=timeout,
+        max_redirects=max_redirects,
+        max_size=max_size,
+        follow_cross_host=bool(args.follow_cross_host),
+    )
+    if not payload["ok"]:
+        emit_error(
+            f"could not analyze {payload['url']}: {payload['error']}",
+            output_format,
+            "error",
+        )
+        return EXIT_ERROR
+    return _emit(payload, _render_http_security_text(payload), output_format)
+
+
+def _run_http(args: argparse.Namespace, config: Config) -> int:
+    output_format = _resolve_output_format(args.output_format, config)
+    if args.http_command == "security":
+        return _run_http_security(args, output_format)
+    print(f"error: unknown http command: {args.http_command}", file=sys.stderr)
+    return EXIT_USAGE
+
+
+def _render_tls_inspect_text(payload: dict) -> str:
+    lines: list[str] = []
+    lines.append(style(f"Host: {payload['host']}:{payload['port']}", "info"))
+    tls_info = payload["tls"] or {}
+    certificate = payload["certificate"] or {}
+    rows = [
+        ("verification", "verified" if payload["verified"] else "failed"),
+        ("verify error", _display(payload["verify_error"])),
+        ("hostname match", _display(payload["hostname_matches"])),
+        ("tls version", _display(tls_info.get("version"))),
+        ("cipher", _display((tls_info.get("cipher") or {}).get("name"))),
+        ("subject", _format_name(certificate.get("subject"))),
+        ("issuer", _format_name(certificate.get("issuer"))),
+        ("valid from", _display(certificate.get("not_before"))),
+        ("valid until", _display(certificate.get("not_after"))),
+        ("days remaining", _display(payload["days_remaining"])),
+    ]
+    lines.append(format_kv(rows))
+    san_dns = certificate.get("san_dns") or []
+    san_ip = certificate.get("san_ip") or []
+    if san_dns or san_ip:
+        lines.append(f"  san: {', '.join([*san_dns, *san_ip])}")
+    findings = payload["findings"]
+    if findings:
+        lines.append("")
+        lines.append(heading("Findings"))
+        for finding in findings:
+            lines.append(
+                f"  [{str(finding['severity']).upper()}] {finding['title']} "
+                f"({finding['confidence']})"
+            )
+            lines.append(f"         {finding['detail']}")
+            lines.append(f"         fix: {finding['remediation']}")
+    lines.append("")
+    lines.append(dim(str(payload["note"])))
+    return "\n".join(lines).rstrip()
+
+
+def _format_name(name: object) -> str:
+    if not isinstance(name, dict) or not name:
+        return "unavailable"
+    preferred = name.get("commonName")
+    if preferred:
+        return str(preferred)
+    key = sorted(name)[0]
+    return f"{key}={name[key]}"
+
+
+def _run_tls_inspect(args: argparse.Namespace, output_format: str) -> int:
+    timeout = args.timeout
+    if timeout <= 0 or timeout > tls_inspect.MAX_TIMEOUT:
+        raise UsageError(
+            f"timeout must be greater than 0 and at most "
+            f"{tls_inspect.MAX_TIMEOUT:g} seconds"
+        )
+    port = args.port
+    if port < 1 or port > 65535:
+        raise UsageError("port must be between 1 and 65535")
+    payload = tls_inspect.inspect(args.hostname, port, timeout)
+    if not payload["ok"]:
+        emit_error(
+            f"could not inspect {payload['host']}:{port}: {payload['error']}",
+            output_format,
+            "error",
+        )
+        return EXIT_ERROR
+    return _emit(payload, _render_tls_inspect_text(payload), output_format)
+
+
+def _run_tls(args: argparse.Namespace, config: Config) -> int:
+    output_format = _resolve_output_format(args.output_format, config)
+    if args.tls_command == "inspect":
+        return _run_tls_inspect(args, output_format)
+    print(f"error: unknown tls command: {args.tls_command}", file=sys.stderr)
+    return EXIT_USAGE
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI and return a process exit code."""
     parser = build_parser()
@@ -2248,6 +2516,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print("error: configuration could not be loaded", file=sys.stderr)
                 return EXIT_CONFIG
             return _run_archive(args, config)
+        if args.command == "http":
+            if config is None:
+                print("error: configuration could not be loaded", file=sys.stderr)
+                return EXIT_CONFIG
+            return _run_http(args, config)
+        if args.command == "tls":
+            if config is None:
+                print("error: configuration could not be loaded", file=sys.stderr)
+                return EXIT_CONFIG
+            return _run_tls(args, config)
         print(f"error: unknown command: {args.command}", file=sys.stderr)
         return EXIT_USAGE
     except ArsenalError as exc:

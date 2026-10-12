@@ -128,6 +128,10 @@ class NestedHelpTests(unittest.TestCase):
             ["secrets", "scan", "--help"],
             ["archive", "--help"],
             ["archive", "inspect", "--help"],
+            ["http", "--help"],
+            ["http", "security", "--help"],
+            ["tls", "--help"],
+            ["tls", "inspect", "--help"],
             ["doctor", "--help"],
             ["list", "--help"],
         ]
@@ -147,12 +151,22 @@ class ListCommandTests(unittest.TestCase):
         self.assertIn("list", stdout)
         self.assertIn("planned", stdout.lower())
 
-    def test_list_reports_seven_categories(self) -> None:
+    def test_list_reports_nine_categories(self) -> None:
         code, stdout, _ = run_cli(["list", "--format", "json"])
         self.assertEqual(code, EXIT_OK)
         payload = json.loads(stdout)
-        self.assertEqual(len(payload["categories"]), 7)
-        for name in ("recon", "ctf", "linux", "fs", "forensics", "secrets", "archive"):
+        self.assertEqual(len(payload["categories"]), 9)
+        for name in (
+            "recon",
+            "ctf",
+            "linux",
+            "fs",
+            "forensics",
+            "secrets",
+            "archive",
+            "http",
+            "tls",
+        ):
             self.assertIn(name, [category["key"] for category in payload["categories"]])
 
     def test_list_marks_implemented_flags_match_catalog(self) -> None:

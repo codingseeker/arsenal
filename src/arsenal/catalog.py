@@ -78,7 +78,6 @@ CATEGORIES: tuple[Category, ...] = (
                 True,
             ),
             CommandInfo("subdomains", "Enumerate subdomains from public sources."),
-            CommandInfo("tls", "Inspect TLS certificate details for a host."),
             CommandInfo(
                 "urlparts",
                 "Analyze URLs and query strings without network access.",
@@ -219,6 +218,36 @@ CATEGORIES: tuple[Category, ...] = (
             CommandInfo(
                 "scan",
                 "Scan files for likely secrets and high-entropy candidates.",
+                True,
+            ),
+        ),
+    ),
+    Category(
+        key="http",
+        title="HTTP Security Analysis",
+        description=(
+            "Read-only analysis of HTTP response security headers, cookies, "
+            "information disclosure, and redirect behaviour."
+        ),
+        commands=(
+            CommandInfo(
+                "security",
+                "Analyze HTTP response security posture.",
+                True,
+            ),
+        ),
+    ),
+    Category(
+        key="tls",
+        title="TLS Inspection",
+        description=(
+            "Read-only inspection of TLS certificates and negotiated "
+            "connection parameters."
+        ),
+        commands=(
+            CommandInfo(
+                "inspect",
+                "Inspect TLS certificate details for a host.",
                 True,
             ),
         ),
