@@ -982,6 +982,32 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="BYTES",
         help=f"flag entries whose declared size exceeds BYTES (default {archive_inspect.DEFAULT_MAX_ENTRY_SIZE})",
     )
+    inspect_parser.add_argument(
+        "--recursive",
+        action="store_true",
+        help="inspect nested ZIP and TAR archives found inside entries",
+    )
+    inspect_parser.add_argument(
+        "--max-depth",
+        type=int,
+        default=archive_inspect.DEFAULT_MAX_DEPTH,
+        metavar="N",
+        help=(
+            "maximum nested archive depth (default "
+            f"{archive_inspect.DEFAULT_MAX_DEPTH}, max "
+            f"{archive_inspect.MAX_DEPTH_HARD_CAP})"
+        ),
+    )
+    inspect_parser.add_argument(
+        "--max-nested-archives",
+        type=int,
+        default=archive_inspect.DEFAULT_MAX_NESTED_ARCHIVES,
+        metavar="N",
+        help=(
+            "maximum number of nested archives inspected "
+            f"(default {archive_inspect.DEFAULT_MAX_NESTED_ARCHIVES})"
+        ),
+    )
     _add_output_flag(inspect_parser)
 
     return parser
@@ -2072,26 +2098,57 @@ def _render_archive_inspect_text(payload: dict) -> str:
         ("archive size", human_size(payload["archive_size"])),
         ("overall ratio", f"{ratio:.2f}" if ratio is not None else "n/a"),
     ]
+    if payload["recursive"]:
+        rows.append(
+            (
+                "nested archives",
+                f"{len(payload['nested_archives'])} "
+                f"(max depth {payload['limits']['max_depth']})",
+            )
+        )
     lines.append(format_kv(rows))
     if payload["truncated"]:
-        lines.append(dim(f"stopped early: limits {payload['limits']}"))
+        lines.append(
+            dim(
+                f"stopped early: {payload['limit_reached']} "
+                f"(limits {payload['limits']})"
+            )
+        )
+    if payload["nested_errors"]:
+        lines.append(heading("Nested archive errors"))
+        for error in payload["nested_errors"]:
+            lines.append(f"  {error['path']} ({error['message']})")
+    if payload["nested_archives"]:
+        lines.append(heading("Nested archives"))
+        for nested in payload["nested_archives"]:
+            lines.append(
+                f"  {nested['path']}  {nested['format']}  depth {nested['depth']}"
+            )
     if payload["issues"]:
         lines.append(heading("Suspicious indicators"))
         for issue in payload["issues"]:
             lines.append(f"  {issue['issue']}: {issue['name']} ({issue['detail']})")
     lines.append("")
-    rows = [
-        [
-            entry["name"],
-            entry["type"],
-            human_size(entry["size"]),
-            f"{entry['ratio']:.2f}" if entry["ratio"] is not None else "-",
-            ",".join(entry["flags"]) if entry["flags"] else "-",
-        ]
-        for entry in payload["entries"]
-    ]
+    recursive_table = payload["recursive"]
+    rows = []
+    for entry in payload["entries"]:
+        row = [entry["name"]]
+        if recursive_table:
+            row.append(str(entry["depth"]))
+        row.extend(
+            [
+                entry["type"],
+                human_size(entry["size"]),
+                f"{entry['ratio']:.2f}" if entry["ratio"] is not None else "-",
+                ",".join(entry["flags"]) if entry["flags"] else "-",
+            ]
+        )
+        rows.append(row)
+    headers = ["Name", "Type", "Size", "Ratio", "Flags"]
+    if recursive_table:
+        headers = ["Name", "Depth", "Type", "Size", "Ratio", "Flags"]
     if rows:
-        lines.append(format_table(["Name", "Type", "Size", "Ratio", "Flags"], rows))
+        lines.append(format_table(headers, rows))
     else:
         lines.append("(no entries)")
     lines.append("")
@@ -2105,6 +2162,9 @@ def _run_archive_inspect(args: argparse.Namespace, output_format: str) -> int:
         max_entries=args.max_entries,
         max_total_size=args.max_total_size,
         max_entry_size=args.max_entry_size,
+        recursive=args.recursive,
+        max_depth=args.max_depth,
+        max_nested_archives=args.max_nested_archives,
     )
     _emit(payload, _render_archive_inspect_text(payload), output_format)
     return EXIT_OK
