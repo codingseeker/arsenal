@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
+import json
 import math
 import os
 import re
+import tempfile
 from pathlib import Path
 
 from arsenal.core.errors import InputError
@@ -19,6 +22,12 @@ DEFAULT_MIN_SEVERITY = "low"
 DEFAULT_FAIL_ON = "high"
 
 REDACTED = "<redacted>"
+
+BASELINE_VERSION = 1
+BASELINE_KIND = "arsenal-secrets-baseline"
+ALLOWLIST_VERSION = 1
+ALLOWLIST_KIND = "arsenal-secrets-allowlist"
+_FINGERPRINT_PREFIX = "arsenal-secrets-fingerprint-v1"
 
 DEFAULT_EXCLUDED_DIRS = frozenset(
     {
@@ -294,6 +303,251 @@ def _looks_binary(data: bytes) -> bool:
     return b"\x00" in data[:8192]
 
 
+def _normalize_slashes(value: str) -> str:
+    return value.replace("\\", "/")
+
+
+def _relative_path(path: Path, root: Path) -> str:
+    try:
+        resolved = path.resolve()
+        root_resolved = root.resolve()
+        return resolved.relative_to(root_resolved).as_posix()
+    except (ValueError, OSError):
+        return path.as_posix()
+
+
+def _fingerprint(rule: str, rel_path: str, identity: int) -> str:
+    digest = hashlib.sha256()
+    digest.update(_FINGERPRINT_PREFIX.encode("utf-8"))
+    digest.update(b"\x00")
+    digest.update(rule.encode("utf-8"))
+    digest.update(b"\x00")
+    digest.update(rel_path.encode("utf-8"))
+    digest.update(b"\x00")
+    digest.update(str(identity).encode("ascii"))
+    return digest.hexdigest()
+
+
+def _valid_fingerprint(value: str) -> bool:
+    if len(value) != 64:
+        return False
+    return all(char in "0123456789abcdef" for char in value)
+
+
+def _enrich_findings(findings: list[dict]) -> None:
+    grouped: dict[str, list[dict]] = {}
+    for finding in findings:
+        grouped.setdefault(finding["path"], []).append(finding)
+    for file_findings in grouped.values():
+        ordered = sorted(
+            file_findings,
+            key=lambda finding: (
+                finding["line"],
+                finding["column"],
+                finding["rule"],
+            ),
+        )
+        counts: dict[tuple[str, str], int] = {}
+        for finding in ordered:
+            key = (finding["rule"], finding["rel_path"])
+            identity = counts.get(key, 0) + 1
+            counts[key] = identity
+            finding["identity"] = identity
+            finding["fingerprint"] = _fingerprint(
+                finding["rule"], finding["rel_path"], identity
+            )
+
+
+def _load_json_document(path: Path, what: str) -> dict:
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except OSError as exc:
+        raise InputError(f"cannot read {what} {path}: {exc}") from None
+    except json.JSONDecodeError as exc:
+        raise InputError(f"malformed {what} {path}: {exc}") from None
+    if not isinstance(data, dict):
+        raise InputError(f"malformed {what} {path}: expected a JSON object")
+    return data
+
+
+def _load_baseline(path: Path) -> tuple[tuple[str, str, str], ...]:
+    data = _load_json_document(path, "baseline")
+    version = data.get("version")
+    if version != BASELINE_VERSION:
+        raise InputError(
+            f"unsupported baseline version {version!r} in {path} "
+            f"(expected {BASELINE_VERSION})"
+        )
+    kind = data.get("kind")
+    if kind != BASELINE_KIND:
+        raise InputError(
+            f"invalid baseline kind {kind!r} in {path} "
+            f"(expected {BASELINE_KIND!r})"
+        )
+    findings = data.get("findings")
+    if not isinstance(findings, list):
+        raise InputError(f"malformed baseline {path}: 'findings' must be a list")
+    result: list[tuple[str, str, str]] = []
+    for index, entry in enumerate(findings):
+        if not isinstance(entry, dict):
+            raise InputError(
+                f"malformed baseline {path}: findings[{index}] is not an object"
+            )
+        rule = entry.get("rule")
+        rel_path = entry.get("path")
+        fingerprint = entry.get("fingerprint")
+        if not isinstance(rule, str) or not rule:
+            raise InputError(
+                f"malformed baseline {path}: findings[{index}] is missing "
+                "a non-empty 'rule'"
+            )
+        if not isinstance(rel_path, str) or not rel_path:
+            raise InputError(
+                f"malformed baseline {path}: findings[{index}] is missing "
+                "a non-empty 'path'"
+            )
+        if not isinstance(fingerprint, str) or not _valid_fingerprint(fingerprint):
+            raise InputError(
+                f"malformed baseline {path}: findings[{index}] has an "
+                "invalid 'fingerprint'"
+            )
+        result.append((rule, _normalize_slashes(rel_path), fingerprint))
+    return tuple(result)
+
+
+def _load_allowlist(path: Path) -> tuple[tuple[str, str, int | None, str], ...]:
+    data = _load_json_document(path, "allowlist")
+    version = data.get("version")
+    if version != ALLOWLIST_VERSION:
+        raise InputError(
+            f"unsupported allowlist version {version!r} in {path} "
+            f"(expected {ALLOWLIST_VERSION})"
+        )
+    kind = data.get("kind")
+    if kind != ALLOWLIST_KIND:
+        raise InputError(
+            f"invalid allowlist kind {kind!r} in {path} "
+            f"(expected {ALLOWLIST_KIND!r})"
+        )
+    rules = data.get("rules")
+    if not isinstance(rules, list):
+        raise InputError(f"malformed allowlist {path}: 'rules' must be a list")
+    result: list[tuple[str, str, int | None, str]] = []
+    for index, rule in enumerate(rules):
+        if not isinstance(rule, dict):
+            raise InputError(
+                f"malformed allowlist {path}: rules[{index}] is not an object"
+            )
+        rule_id = rule.get("rule")
+        rule_path = rule.get("path")
+        reason = rule.get("reason")
+        if not isinstance(rule_id, str) or not rule_id:
+            raise InputError(
+                f"malformed allowlist {path}: rules[{index}] is missing "
+                "a non-empty 'rule'"
+            )
+        if rule_id == "*":
+            raise InputError(
+                f"malformed allowlist {path}: rules[{index}] uses a global "
+                "rule id '*'"
+            )
+        if not isinstance(rule_path, str) or not rule_path:
+            raise InputError(
+                f"malformed allowlist {path}: rules[{index}] is missing "
+                "a non-empty 'path'"
+            )
+        if not isinstance(reason, str) or not reason:
+            raise InputError(
+                f"malformed allowlist {path}: rules[{index}] is missing "
+                "a non-empty 'reason'"
+            )
+        line = rule.get("line")
+        if line is not None and (
+            not isinstance(line, int) or isinstance(line, bool) or line <= 0
+        ):
+            raise InputError(
+                f"malformed allowlist {path}: rules[{index}] has an invalid "
+                "'line'"
+            )
+        rule_path = _normalize_slashes(rule_path)
+        if line is None and rule_path and all(ch in "*?" for ch in rule_path):
+            raise InputError(
+                f"malformed allowlist {path}: rules[{index}] would suppress "
+                "findings for every path (add a 'line' constraint)"
+            )
+        result.append((rule_id, rule_path, line, reason))
+    return tuple(result)
+
+
+def _matches_allowlist(
+    item: tuple[str, str, int | None, str],
+    rule_id: str,
+    rel_path: str,
+    line: int,
+) -> bool:
+    allow_rule, allow_path, allow_line, _reason = item
+    if rule_id != allow_rule:
+        return False
+    if allow_line is not None and line != allow_line:
+        return False
+    return fnmatch.fnmatch(rel_path, allow_path)
+
+
+def _baseline_document(findings: list[dict]) -> dict:
+    entries = [
+        {
+            "rule": finding["rule"],
+            "path": finding["rel_path"],
+            "fingerprint": finding["fingerprint"],
+        }
+        for finding in findings
+    ]
+    entries.sort(
+        key=lambda entry: (entry["path"], entry["rule"], entry["fingerprint"])
+    )
+    return {
+        "version": BASELINE_VERSION,
+        "kind": BASELINE_KIND,
+        "findings": entries,
+    }
+
+
+def _write_baseline_atomic(path: Path, document: dict) -> None:
+    parent = path.parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise InputError(
+            f"cannot create directory for baseline {path}: {exc}"
+        ) from None
+    fd = None
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".tmp", dir=parent
+        )
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = None
+            json.dump(document, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.replace(tmp_path, path)
+        tmp_path = None
+    except (OSError, TypeError) as exc:
+        raise InputError(f"cannot write baseline {path}: {exc}") from None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def collect(
     target: Path,
     *,
@@ -302,6 +556,9 @@ def collect(
     max_results: int = DEFAULT_MAX_RESULTS,
     min_severity: str = DEFAULT_MIN_SEVERITY,
     fail_on: str = DEFAULT_FAIL_ON,
+    baseline: Path | None = None,
+    update_baseline: Path | None = None,
+    allowlist: Path | None = None,
 ) -> dict:
     if min_severity not in SEVERITY_ORDER:
         raise InputError(
@@ -313,9 +570,18 @@ def collect(
             f"invalid fail-on severity: {fail_on} "
             f"(expected none or one of {', '.join(SEVERITY_ORDER)})"
         )
+    if baseline is not None and update_baseline is not None:
+        raise InputError(
+            "use either --baseline or --update-baseline, not both"
+        )
+    if not target.is_file() and not target.is_dir():
+        raise InputError(f"path does not exist: {target}")
     max_size = _clamp(max_size, 1, MAX_FILE_SIZE_HARD_CAP)
     max_results = _clamp(max_results, 1, MAX_RESULTS_HARD_CAP)
     excludes = tuple(excludes)
+    baseline_entries = _load_baseline(baseline) if baseline is not None else ()
+    allowlist_entries = _load_allowlist(allowlist) if allowlist is not None else ()
+    root = target if target.is_dir() else target.parent
     all_findings: list[dict] = []
     errors: list[dict] = []
     files_scanned = 0
@@ -350,10 +616,66 @@ def collect(
                 break
         if truncated:
             break
+    for finding in all_findings:
+        finding["rel_path"] = _relative_path(Path(finding["path"]), root)
+    _enrich_findings(all_findings)
+    finding_fingerprints = {finding["fingerprint"] for finding in all_findings}
+    known_entries = {
+        entry for entry in baseline_entries if entry[2] in finding_fingerprints
+    }
+    known_fingerprints = {entry[2] for entry in known_entries}
+    known = sorted(
+        (
+            {"rule": rule, "path": path, "fingerprint": fingerprint}
+            for rule, path, fingerprint in known_entries
+        ),
+        key=lambda item: (item["path"], item["rule"], item["fingerprint"]),
+    )
+    resolved = sorted(
+        (
+            {"rule": rule, "path": path, "fingerprint": fingerprint}
+            for rule, path, fingerprint in baseline_entries
+            if fingerprint not in known_fingerprints
+        ),
+        key=lambda item: (item["path"], item["rule"], item["fingerprint"]),
+    )
+    remaining = [
+        finding
+        for finding in all_findings
+        if finding["fingerprint"] not in known_fingerprints
+    ]
+    allowlisted: list[dict] = []
+    new_pool: list[dict] = []
+    for finding in remaining:
+        matched_item = next(
+            (
+                item
+                for item in allowlist_entries
+                if _matches_allowlist(
+                    item, finding["rule"], finding["rel_path"], finding["line"]
+                )
+            ),
+            None,
+        )
+        if matched_item is not None:
+            allow_rule, _allow_path, _allow_line, reason = matched_item
+            allowlisted.append(
+                {
+                    "rule": allow_rule,
+                    "path": finding["rel_path"],
+                    "line": finding["line"],
+                    "reason": reason,
+                }
+            )
+        else:
+            new_pool.append(finding)
+    allowlisted.sort(
+        key=lambda item: (item["path"], item["rule"], item["line"], item["reason"])
+    )
     min_rank = SEVERITY_ORDER.index(min_severity)
     filtered = [
         finding
-        for finding in all_findings
+        for finding in new_pool
         if SEVERITY_ORDER.index(finding["severity"]) >= min_rank
     ]
     confirmed = sum(
@@ -365,8 +687,27 @@ def collect(
     fail_rank = SEVERITY_ORDER.index(fail_on) if fail_on != "none" else None
     failed = fail_rank is not None and any(
         SEVERITY_ORDER.index(finding["severity"]) >= fail_rank
-        for finding in all_findings
+        for finding in new_pool
     )
+    baseline_written: str | None = None
+    baseline_entry_count = 0
+    if update_baseline is not None:
+        document = _baseline_document(all_findings)
+        baseline_entry_count = len(document["findings"])
+        _write_baseline_atomic(update_baseline, document)
+        baseline_written = str(update_baseline)
+    note = (
+        "Scan completed. Absence of findings does not prove that a file "
+        "is free of secrets."
+    )
+    if baseline is not None:
+        note += (
+            " Baseline comparison is by deterministic fingerprint; only "
+            "new, non-allowlisted findings are reported and drive the "
+            "failure exit code."
+        )
+    if truncated:
+        note += " Scan stopped early; baseline comparison is partial."
     return {
         "ok": True,
         "command": "secrets scan",
@@ -376,10 +717,19 @@ def collect(
         "skipped_binary": skipped_binary,
         "skipped_oversize": skipped_oversize,
         "finding_count": len(all_findings),
-        "filtered_count": len(all_findings) - len(filtered),
+        "new_count": len(new_pool),
+        "known_count": len(known),
+        "resolved_count": len(resolved),
+        "allowlisted_count": len(allowlisted),
+        "filtered_count": len(new_pool) - len(filtered),
         "confirmed_count": confirmed,
         "candidate_count": candidates,
         "findings": filtered,
+        "known": known,
+        "resolved": resolved,
+        "allowlisted": allowlisted,
+        "baseline_written": baseline_written,
+        "baseline_entry_count": baseline_entry_count,
         "errors": errors,
         "error_count": len(errors),
         "truncated": truncated,
@@ -390,9 +740,11 @@ def collect(
             "min_severity": min_severity,
             "fail_on": fail_on,
             "excludes": list(excludes),
+            "baseline": str(baseline) if baseline is not None else None,
+            "update_baseline": (
+                str(update_baseline) if update_baseline is not None else None
+            ),
+            "allowlist": str(allowlist) if allowlist is not None else None,
         },
-        "note": (
-            "Scan completed. Absence of findings does not prove that a file "
-            "is free of secrets."
-        ),
+        "note": note,
     }

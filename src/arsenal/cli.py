@@ -901,6 +901,37 @@ def build_parser() -> argparse.ArgumentParser:
             f"LEVEL; none never fails (default {secrets_scan.DEFAULT_FAIL_ON})"
         ),
     )
+    baseline_group = scan_parser.add_mutually_exclusive_group()
+    baseline_group.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help=(
+            "compare against a baseline of known findings; only new, "
+            "non-allowlisted findings are reported and drive the exit code"
+        ),
+    )
+    baseline_group.add_argument(
+        "--update-baseline",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help=(
+            "write the current findings to a baseline file and report them "
+            "normally (atomic write; use either --baseline or --update-baseline)"
+        ),
+    )
+    scan_parser.add_argument(
+        "--allowlist",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help=(
+            "suppress matching findings using a versioned allowlist; "
+            "suppressed findings stay visible as suppressed"
+        ),
+    )
     _add_output_flag(scan_parser)
 
     archive_parser = subparsers.add_parser(
@@ -1934,16 +1965,51 @@ def _render_secrets_scan_text(payload: dict) -> str:
         lines.append(f"    {entry['snippet']}")
         lines.append("")
     if not payload["findings"]:
-        lines.append("No findings.")
+        lines.append("No new findings.")
     lines.append(
         f"files scanned: {payload['files_scanned']}, "
-        f"findings: {payload['finding_count']} "
-        f"(shown {len(payload['findings'])}, confirmed {payload['confirmed_count']}, "
-        f"candidates {payload['candidate_count']})"
+        f"detected: {payload['finding_count']} "
+        f"(new {payload['new_count']}, known {payload['known_count']}, "
+        f"allowlisted {payload['allowlisted_count']})"
+    )
+    lines.append(
+        dim(
+            f"shown {len(payload['findings'])} "
+            f"(confirmed {payload['confirmed_count']}, "
+            f"candidates {payload['candidate_count']})"
+        )
     )
     if payload["filtered_count"]:
         lines.append(
             dim(f"findings hidden by --min-severity: {payload['filtered_count']}")
+        )
+    if payload["known_count"]:
+        lines.append(
+            heading(f"Baseline-known: {payload['known_count']} occurrences")
+        )
+        for entry in payload["known"]:
+            lines.append(f"  {entry['path']}  {entry['rule']}")
+    if payload["resolved_count"]:
+        lines.append(
+            heading(f"Baseline-resolved: {payload['resolved_count']} occurrences")
+        )
+        for entry in payload["resolved"]:
+            lines.append(f"  {entry['path']}  {entry['rule']}")
+    if payload["allowlisted"]:
+        lines.append(
+            heading(f"Allowlisted (suppressed): {payload['allowlisted_count']}")
+        )
+        for entry in payload["allowlisted"]:
+            where = f"{entry['path']}:{entry['line']}" if entry["line"] else entry["path"]
+            lines.append(f"  {where}  {entry['rule']} — {entry['reason']}")
+    if payload["limits"]["baseline"]:
+        lines.append(dim(f"baseline: {payload['limits']['baseline']}"))
+    if payload["baseline_written"] is not None:
+        lines.append(
+            dim(
+                f"baseline written: {payload['baseline_written']} "
+                f"({payload['baseline_entry_count']} entries)"
+            )
         )
     if payload["errors"]:
         lines.append(dim(f"files with read errors: {payload['error_count']}"))
@@ -1963,10 +2029,19 @@ def _run_secrets_scan(args: argparse.Namespace, output_format: str) -> int:
         max_results=args.max_results,
         min_severity=args.min_severity,
         fail_on=args.fail_on,
+        baseline=args.baseline,
+        update_baseline=args.update_baseline,
+        allowlist=args.allowlist,
     )
     for error in payload["errors"]:
         get_logger().warning(
             "unable to scan %s: %s", error["path"], error["message"]
+        )
+    if payload["baseline_written"] is not None:
+        get_logger().info(
+            "baseline written to %s (%d entries)",
+            payload["baseline_written"],
+            payload["baseline_entry_count"],
         )
     _emit(payload, _render_secrets_scan_text(payload), output_format)
     return EXIT_FINDINGS if payload["failed"] else EXIT_OK

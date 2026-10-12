@@ -15,21 +15,21 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class VersionTests(unittest.TestCase):
-    def test_source_version_is_0_6_0(self) -> None:
-        self.assertEqual(__version__, "0.6.0")
-        self.assertEqual(get_version(), "0.6.0")
+    def test_source_version_is_0_7_0(self) -> None:
+        self.assertEqual(__version__, "0.7.0")
+        self.assertEqual(get_version(), "0.7.0")
 
-    def test_pyproject_version_is_0_6_0(self) -> None:
+    def test_pyproject_version_is_0_7_0(self) -> None:
         with (REPO_ROOT / "pyproject.toml").open("rb") as handle:
             data = tomllib.load(handle)
-        self.assertEqual(data["project"]["version"], "0.6.0")
+        self.assertEqual(data["project"]["version"], "0.7.0")
 
-    def test_installed_distribution_is_arsenal_0_6_0(self) -> None:
+    def test_installed_distribution_is_arsenal_0_7_0(self) -> None:
         try:
             installed = importlib.metadata.version("arsenal")
         except importlib.metadata.PackageNotFoundError:
             self.skipTest("arsenal distribution not installed in this interpreter")
-        self.assertEqual(installed, "0.6.0")
+        self.assertEqual(installed, "0.7.0")
 
 
 class ConsoleScriptDeclarationTests(unittest.TestCase):
