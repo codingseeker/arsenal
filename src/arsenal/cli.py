@@ -9,6 +9,7 @@ from pathlib import Path
 
 from arsenal import catalog
 from arsenal.archive import inspect as archive_inspect
+from arsenal.assess import report as assess_report
 from arsenal.core.config import Config, load_config, resolve_config_path
 from arsenal.core.errors import (
     EXIT_CONFIG,
@@ -77,6 +78,8 @@ from arsenal.recon.resolve import (
     STATUS_ORDER,
     STATUS_RESOLVED,
 )
+from arsenal.surface import inventory as surface_inventory
+from arsenal.surface import risks as surface_risks
 from arsenal.version import get_version
 from arsenal.web import http_security
 from arsenal.web import tls as tls_inspect
@@ -84,7 +87,7 @@ from arsenal.web import tls as tls_inspect
 DISPLAY_NAME = "Arsenal"
 PACKAGE_NAME = "arsenal"
 MINIMUM_PYTHON = (3, 11)
-EXPECTED_CATEGORY_COUNT = 9
+EXPECTED_CATEGORY_COUNT = 10
 
 _ERROR_TYPES = {
     UsageError: "usage",
@@ -1123,6 +1126,156 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_output_flag(tls_inspect_parser)
+
+    surface_parser = subparsers.add_parser(
+        "surface",
+        help="local attack-surface inventory",
+        description=(
+            "Read-only inventory of locally observable network interfaces, "
+            "addresses, routes, listening sockets, and services."
+        ),
+    )
+    surface_subparsers = surface_parser.add_subparsers(
+        dest="surface_command", metavar="command", required=True
+    )
+    surface_scan_parser = surface_subparsers.add_parser(
+        "scan",
+        help="inventory the local attack surface",
+        description=(
+            "Collect the local attack surface from system interfaces only: no "
+            "network probes are sent and no remote hosts are scanned."
+        ),
+    )
+    surface_scan_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=surface_inventory.SUBPROCESS_TIMEOUT_SECONDS,
+        metavar="SECONDS",
+        help=(
+            "bound for helper subprocesses such as systemctl "
+            f"(default {surface_inventory.SUBPROCESS_TIMEOUT_SECONDS:g})"
+        ),
+    )
+    surface_scan_parser.add_argument(
+        "--no-services",
+        dest="include_services",
+        action="store_false",
+        help="skip best-effort running-service enumeration",
+    )
+    _add_output_flag(surface_scan_parser)
+
+    assess_parser = subparsers.add_parser(
+        "assess",
+        help="run a unified, read-only security assessment",
+        description=(
+            "Aggregate findings from selected Arsenal checks and previously "
+            "collected results into one normalized, deduplicated report. Only "
+            "the checks you select are run; nothing is executed or modified."
+        ),
+    )
+    assess_parser.add_argument(
+        "--secrets",
+        dest="secrets_paths",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="PATH",
+        help="scan a file or directory for secrets (repeatable)",
+    )
+    assess_parser.add_argument(
+        "--archive",
+        dest="archive_paths",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="PATH",
+        help="inspect an archive, including nested archives (repeatable)",
+    )
+    assess_parser.add_argument(
+        "--fs",
+        dest="fs_paths",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="PATH",
+        help="inspect filesystem metadata for risky permissions (repeatable)",
+    )
+    assess_parser.add_argument(
+        "--file-type",
+        dest="file_type_paths",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="PATH",
+        help="inspect file-type signatures for executable content (repeatable)",
+    )
+    assess_parser.add_argument(
+        "--http",
+        dest="http_urls",
+        action="append",
+        default=[],
+        metavar="URL",
+        help="run an HTTP security analysis against an explicit URL (repeatable)",
+    )
+    assess_parser.add_argument(
+        "--tls",
+        dest="tls_targets",
+        action="append",
+        default=[],
+        metavar="HOST[:PORT]",
+        help="inspect a TLS certificate for an explicit host (repeatable)",
+    )
+    assess_parser.add_argument(
+        "--surface",
+        action="store_true",
+        help="include the local attack-surface inventory",
+    )
+    assess_parser.add_argument(
+        "--from",
+        dest="from_paths",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="JSON",
+        help=(
+            "import findings from a saved JSON result produced by a supported "
+            "subcommand or a previous assessment (repeatable)"
+        ),
+    )
+    assess_parser.add_argument(
+        "--fail-on",
+        dest="fail_on",
+        choices=(*assess_report.schema.SEVERITY_ORDER, "none"),
+        default=assess_report.DEFAULT_FAIL_ON,
+        metavar="SEVERITY",
+        help=(
+            "exit with a findings code when a finding is at or above SEVERITY "
+            f"(default {assess_report.DEFAULT_FAIL_ON}; one of "
+            f"{', '.join(assess_report.schema.SEVERITY_ORDER)}, none)"
+        ),
+    )
+    assess_parser.add_argument(
+        "--min-severity",
+        dest="min_severity",
+        choices=assess_report.schema.SEVERITY_ORDER,
+        default=assess_report.DEFAULT_MIN_SEVERITY,
+        metavar="SEVERITY",
+        help=(
+            "exclude findings below SEVERITY from output and counts "
+            f"(default {assess_report.DEFAULT_MIN_SEVERITY})"
+        ),
+    )
+    assess_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=assess_report.DEFAULT_TIMEOUT,
+        metavar="SECONDS",
+        help=(
+            "timeout for network-aware checks "
+            f"(default {assess_report.DEFAULT_TIMEOUT:g})"
+        ),
+    )
+    _add_output_flag(assess_parser)
 
     return parser
 
@@ -2446,6 +2599,299 @@ def _run_tls(args: argparse.Namespace, config: Config) -> int:
     return EXIT_USAGE
 
 
+def _render_surface_scan_text(payload: dict) -> str:
+    if not payload.get("ok"):
+        return f"error: {payload.get('error')}"
+    platform_info = payload.get("platform") or {}
+    lines = [heading("Local attack surface")]
+    lines.append(
+        format_kv(
+            [
+                ("hostname", _display(payload.get("hostname"))),
+                ("platform", _display(platform_info.get("system"))),
+                ("release", _display(platform_info.get("release"))),
+                ("interfaces", str(len(payload.get("interfaces") or []))),
+                ("routes", str(len(payload.get("routes") or []))),
+                ("risk assessment", str(payload.get("risk_assessment") or "none")),
+            ]
+        )
+    )
+    interfaces = payload.get("interfaces") or []
+    if interfaces:
+        lines.append("")
+        lines.append(heading("Interfaces"))
+        rows = []
+        for interface in interfaces:
+            addresses = [
+                f"{address.get('address')}/{address.get('prefixlen')} "
+                f"({address.get('class')})"
+                for address in interface.get("addresses") or []
+            ]
+            rows.append(
+                (
+                    str(interface.get("name")),
+                    "up" if interface.get("up") else "down",
+                    ", ".join(addresses) if addresses else "-",
+                )
+            )
+        lines.append(format_table(("Interface", "State", "Addresses"), rows))
+    routes = payload.get("routes") or []
+    if routes:
+        lines.append("")
+        lines.append(heading("Routes"))
+        rows = []
+        for route in routes:
+            prefix = route.get("prefixlen")
+            destination = str(route.get("destination"))
+            cidr = f"{destination}/{prefix}" if prefix is not None else destination
+            rows.append(
+                (
+                    str(route.get("family")),
+                    cidr,
+                    _display(route.get("gateway")),
+                    str(route.get("interface")),
+                    "default" if route.get("default") else "",
+                )
+            )
+        lines.append(
+            format_table(("Family", "Destination", "Gateway", "Interface", ""), rows)
+        )
+    listeners = payload.get("listeners") or {}
+    sockets = listeners.get("sockets") or []
+    lines.append("")
+    lines.append(heading("Listening sockets"))
+    if not listeners.get("ok"):
+        lines.append(dim(f"unavailable: {listeners.get('error')}"))
+    elif not sockets:
+        lines.append("No listening TCP or UDP sockets found.")
+    else:
+        rows = []
+        for entry in sockets:
+            local = entry.get("local") or {}
+            process = entry.get("process")
+            process_text = (
+                f"{process['name']} ({process['pid']})"
+                if isinstance(process, dict)
+                else "unavailable"
+            )
+            rows.append(
+                (
+                    str(entry.get("protocol")),
+                    str(local.get("address")),
+                    str(local.get("port")),
+                    str(entry.get("exposure")),
+                    _display(entry.get("service")),
+                    process_text,
+                )
+            )
+        lines.append(
+            format_table(
+                ("Protocol", "Address", "Port", "Exposure", "Service", "Process"),
+                rows,
+            )
+        )
+    services = payload.get("services") or {}
+    lines.append("")
+    lines.append(heading("Services"))
+    if not services.get("ok"):
+        lines.append(dim(f"unavailable: {services.get('error')}"))
+    else:
+        units = services.get("services") or []
+        if not units:
+            lines.append("No running service units reported.")
+        for unit in units:
+            endpoints = unit.get("endpoints") or []
+            endpoint_text = ""
+            if endpoints:
+                endpoint_text = f"  [{', '.join(str(item) for item in endpoints)}]"
+            lines.append(
+                f"  {unit.get('unit')}  {unit.get('active')}/{unit.get('sub')}  "
+                f"{unit.get('description') or ''}{endpoint_text}"
+            )
+    risks = payload.get("risks") or []
+    if risks:
+        lines.append("")
+        lines.append(heading("Risk observations"))
+        for finding in risks:
+            lines.append(
+                f"  [{str(finding['severity']).upper()}] {finding['title']} "
+                f"({finding['confidence']})"
+            )
+            lines.append(f"         {finding['detail']}")
+            lines.append(f"         fix: {finding['remediation']}")
+    warnings = payload.get("warnings") or []
+    if warnings:
+        lines.append("")
+        for warning in warnings:
+            lines.append(dim(f"warning: {warning}"))
+    lines.append("")
+    lines.append(dim(str(payload.get("note"))))
+    return "\n".join(lines).rstrip()
+
+
+def _run_surface_scan(args: argparse.Namespace, output_format: str) -> int:
+    timeout = args.timeout
+    if timeout <= 0:
+        raise UsageError("timeout must be greater than 0")
+    inventory = surface_inventory.collect(
+        include_services=args.include_services, timeout=timeout
+    )
+    payload: dict = dict(inventory)
+    if inventory.get("ok"):
+        risks = surface_risks.assess(inventory)
+        payload["risks"] = risks["findings"]
+        payload["risk_counts"] = risks["counts"]
+        payload["risk_assessment"] = risks["assessment"]
+    if not payload.get("ok"):
+        emit_error(
+            f"could not inventory the attack surface: {payload.get('error')}",
+            output_format,
+            "error",
+        )
+        return EXIT_ERROR
+    return _emit(payload, _render_surface_scan_text(payload), output_format)
+
+
+def _run_surface(args: argparse.Namespace, config: Config) -> int:
+    output_format = _resolve_output_format(args.output_format, config)
+    if args.surface_command == "scan":
+        return _run_surface_scan(args, output_format)
+    print(f"error: unknown surface command: {args.surface_command}", file=sys.stderr)
+    return EXIT_USAGE
+
+
+def _render_assess_text(payload: dict) -> str:
+    severities = assess_report.schema.SEVERITY_ORDER
+    lines = [heading("Security assessment")]
+    lines.append(
+        format_kv(
+            [
+                ("overall", str(payload["overall"])),
+                ("findings", str(payload["finding_count"])),
+                ("failed", "yes" if payload["failed"] else "no"),
+                ("complete", "yes" if payload["complete"] else "no"),
+                ("fail-on", str(payload["fail_on"])),
+            ]
+        )
+    )
+    lines.append("")
+    lines.append(heading("Checks"))
+    if payload["checks"]:
+        rows = [
+            (
+                str(check["status"]),
+                str(check["source"]),
+                str(check["name"]),
+                str(check["finding_count"]),
+                str(check["detail"]),
+            )
+            for check in payload["checks"]
+        ]
+        lines.append(format_table(("Status", "Source", "Check", "Findings", "Detail"), rows))
+    else:
+        lines.append("No checks selected.")
+    counts = payload["severity_counts"]
+    lines.append("")
+    lines.append(heading("Severity counts"))
+    lines.append(format_kv([(severity, str(counts.get(severity, 0))) for severity in severities]))
+    if payload["sources"]:
+        lines.append("")
+        lines.append(heading("Sources"))
+        for source in payload["sources"]:
+            source_counts = source["severity_counts"]
+            summary = ", ".join(
+                f"{severity} {source_counts.get(severity, 0)}"
+                for severity in severities
+            )
+            lines.append(
+                f"  {source['source']}: {source['finding_count']} findings "
+                f"({summary})"
+            )
+    findings = payload["findings"]
+    if findings:
+        lines.append("")
+        lines.append(heading("Findings"))
+        for finding in findings:
+            lines.append(
+                f"  [{str(finding['severity']).upper()}] {finding['title']} "
+                f"({finding['confidence']}, {finding['source']})"
+            )
+            if finding.get("target"):
+                target = str(finding["target"])
+                if finding.get("location"):
+                    target = f"{target} :: {finding['location']}"
+                lines.append(f"         target: {target}")
+            lines.append(f"         {finding['description']}")
+            for evidence in finding.get("evidence") or []:
+                lines.append(f"         evidence: {evidence}")
+            if finding.get("remediation"):
+                lines.append(f"         fix: {finding['remediation']}")
+            origins = ", ".join(str(origin) for origin in finding.get("origins") or [])
+            lines.append(f"         origins: {origins}")
+    else:
+        lines.append("")
+        lines.append("No findings from the selected checks.")
+    if not payload["complete"]:
+        lines.append("")
+        lines.append(
+            dim(
+                "Assessment incomplete: at least one selected check failed or "
+                "was unavailable."
+            )
+        )
+    if payload["filtered_count"]:
+        lines.append(
+            dim(
+                f"{payload['filtered_count']} finding(s) below "
+                f"min-severity {payload['min_severity']} hidden."
+            )
+        )
+    lines.append("")
+    lines.append(dim(str(payload["note"])))
+    return "\n".join(lines).rstrip()
+
+
+def _run_assess(args: argparse.Namespace, config: Config) -> int:
+    output_format = _resolve_output_format(args.output_format, config)
+    if not args.surface and not any(
+        (
+            args.secrets_paths,
+            args.archive_paths,
+            args.fs_paths,
+            args.file_type_paths,
+            args.http_urls,
+            args.tls_targets,
+            args.from_paths,
+        )
+    ):
+        raise UsageError(
+            "no checks selected; pass at least one of --secrets, --archive, "
+            "--fs, --file-type, --http, --tls, --surface, or --from"
+        )
+    timeout = args.timeout
+    if timeout <= 0 or timeout > http_security.MAX_TIMEOUT:
+        raise UsageError(
+            f"timeout must be greater than 0 and at most "
+            f"{http_security.MAX_TIMEOUT:g} seconds"
+        )
+    checks = assess_report.run_checks(
+        secrets_paths=[str(path) for path in args.secrets_paths],
+        archive_paths=[str(path) for path in args.archive_paths],
+        fs_paths=[str(path) for path in args.fs_paths],
+        file_type_paths=[str(path) for path in args.file_type_paths],
+        http_urls=list(args.http_urls),
+        tls_targets=list(args.tls_targets),
+        surface=bool(args.surface),
+        from_paths=[str(path) for path in args.from_paths],
+        timeout=args.timeout,
+    )
+    payload = assess_report.build(
+        checks, fail_on=args.fail_on, min_severity=args.min_severity
+    )
+    _emit(payload, _render_assess_text(payload), output_format)
+    return EXIT_FINDINGS if payload["failed"] else EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI and return a process exit code."""
     parser = build_parser()
@@ -2526,6 +2972,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print("error: configuration could not be loaded", file=sys.stderr)
                 return EXIT_CONFIG
             return _run_tls(args, config)
+        if args.command == "surface":
+            if config is None:
+                print("error: configuration could not be loaded", file=sys.stderr)
+                return EXIT_CONFIG
+            return _run_surface(args, config)
+        if args.command == "assess":
+            if config is None:
+                print("error: configuration could not be loaded", file=sys.stderr)
+                return EXIT_CONFIG
+            return _run_assess(args, config)
         print(f"error: unknown command: {args.command}", file=sys.stderr)
         return EXIT_USAGE
     except ArsenalError as exc:

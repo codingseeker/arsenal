@@ -350,6 +350,7 @@ def inspect(
     host = parse_hostname(hostname).canonical
     verify_context = context if context is not None else ssl.create_default_context()
     payload: dict[str, object] = {
+        "command": "tls inspect",
         "host": host,
         "port": port,
         "server_name": host,

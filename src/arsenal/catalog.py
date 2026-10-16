@@ -32,6 +32,11 @@ class Category:
 CORE_COMMANDS: tuple[CommandInfo, ...] = (
     CommandInfo("doctor", "Check the environment and installation health.", True),
     CommandInfo("list", "Show Arsenal categories and command status.", True),
+    CommandInfo(
+        "assess",
+        "Run a unified, read-only security assessment.",
+        True,
+    ),
 )
 
 CATEGORIES: tuple[Category, ...] = (
@@ -248,6 +253,21 @@ CATEGORIES: tuple[Category, ...] = (
             CommandInfo(
                 "inspect",
                 "Inspect TLS certificate details for a host.",
+                True,
+            ),
+        ),
+    ),
+    Category(
+        key="surface",
+        title="Local Attack Surface",
+        description=(
+            "Read-only inventory of locally observable network interfaces, "
+            "addresses, routes, listeners, and services."
+        ),
+        commands=(
+            CommandInfo(
+                "scan",
+                "Inventory the local attack surface.",
                 True,
             ),
         ),

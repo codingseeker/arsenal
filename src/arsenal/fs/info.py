@@ -72,6 +72,7 @@ def collect(paths: Sequence[Path]) -> dict[str, object]:
     failures = [entry for entry in entries if entry["error"] is not None]
     return {
         "ok": not failures,
+        "command": "fs info",
         "entries": entries,
         "count": len(entries),
         "failures": len(failures),

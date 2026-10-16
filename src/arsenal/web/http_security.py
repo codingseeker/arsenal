@@ -717,6 +717,7 @@ def analyze(
     findings, counts, assessment = assemble(findings)
 
     payload: dict[str, object] = {
+        "command": "http security",
         "url": normalized,
         "host": host,
         "scheme": initial_scheme,

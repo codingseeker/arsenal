@@ -18,7 +18,17 @@ class HelpAndVersionTests(unittest.TestCase):
         code, stdout, _ = run_cli(["--help"])
         self.assertEqual(code, EXIT_OK)
         self.assertIn("usage", stdout.lower())
-        for name in ("doctor", "list", "recon", "ctf", "fs", "forensics", "linux"):
+        for name in (
+            "doctor",
+            "list",
+            "recon",
+            "ctf",
+            "fs",
+            "forensics",
+            "linux",
+            "surface",
+            "assess",
+        ):
             self.assertIn(name, stdout)
 
     def test_version_reports_installed_version(self) -> None:
@@ -151,11 +161,11 @@ class ListCommandTests(unittest.TestCase):
         self.assertIn("list", stdout)
         self.assertIn("planned", stdout.lower())
 
-    def test_list_reports_nine_categories(self) -> None:
+    def test_list_reports_ten_categories(self) -> None:
         code, stdout, _ = run_cli(["list", "--format", "json"])
         self.assertEqual(code, EXIT_OK)
         payload = json.loads(stdout)
-        self.assertEqual(len(payload["categories"]), 9)
+        self.assertEqual(len(payload["categories"]), 10)
         for name in (
             "recon",
             "ctf",

@@ -21,7 +21,7 @@ with Path("pyproject.toml").open("rb") as handle:
 
 project = data["project"]
 assert project["name"] == "arsenal", project["name"]
-assert project["version"] == "0.9.0", project["version"]
+assert project["version"] == "1.0.0", project["version"]
 assert project["requires-python"] == ">=3.11", project["requires-python"]
 assert data["project"]["scripts"]["arsenal"] == "arsenal.cli:main", project["scripts"]
 assert "st" not in data["project"]["scripts"], "st console script must be removed"
