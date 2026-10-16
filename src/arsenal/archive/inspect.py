@@ -21,6 +21,7 @@ MAX_NESTED_ARCHIVES_HARD_CAP = 100_000
 HIGH_RATIO_THRESHOLD = 100
 HIGH_RATIO_MIN_SIZE = 1024
 HEAD_BYTES = 512
+LINK_TARGET_MAX = 4096
 
 COMPRESSION_LABELS = {
     0: "stored",
@@ -108,6 +109,29 @@ def _zip_entry_type(info: zipfile.ZipInfo) -> str:
     if ((info.external_attr >> 16) & 0o170000) == 0o120000:
         return "symlink"
     return "file"
+
+
+def _zip_link_target(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> str | None:
+    """Read a ZIP symlink entry's target from its stored content.
+
+    ZIP archives record a symlink's target as the entry body (there is no
+    dedicated link metadata field, unlike TAR). The read is bounded so a
+    malicious entry can never be decompressed without limit, and a target that
+    cannot be read is simply reported as unavailable.
+    """
+    try:
+        with archive.open(info) as stream:
+            raw = stream.read(LINK_TARGET_MAX)
+    except (
+        OSError,
+        RuntimeError,
+        NotImplementedError,
+        ValueError,
+        EOFError,
+        zipfile.BadZipFile,
+    ):
+        return None
+    return raw.decode("utf-8", "replace")
 
 
 def _tar_member_type(member: tarfile.TarInfo) -> str:
@@ -315,6 +339,9 @@ def _walk_zip(archive: zipfile.ZipFile, depth: int, label: str | None, state: _S
         state.total += info.file_size
         entry_type = _zip_entry_type(info)
         state.counts[entry_type] += 1
+        link_target = None
+        if entry_type == "symlink":
+            link_target = _zip_link_target(archive, info)
         ratio = None
         if entry_type == "file" and info.compress_size:
             ratio = info.file_size / info.compress_size
@@ -328,7 +355,7 @@ def _walk_zip(archive: zipfile.ZipFile, depth: int, label: str | None, state: _S
             entry_type,
             info.file_size,
             ratio,
-            None,
+            link_target,
             state.max_entry_size,
             mark_links=True,
         )
@@ -350,7 +377,7 @@ def _walk_zip(archive: zipfile.ZipFile, depth: int, label: str | None, state: _S
             "compressed_size": info.compress_size or None,
             "ratio": round(ratio, 2) if ratio is not None else None,
             "compression": method,
-            "link_target": None,
+            "link_target": link_target,
             "duplicate": duplicate,
             "flags": flags,
             "depth": depth,

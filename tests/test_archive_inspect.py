@@ -192,6 +192,47 @@ class TarInspectionTests(unittest.TestCase):
         self.assertEqual(payload["entries"][0]["link_target"], "real.txt")
         self.assertEqual(payload["issues"], [])
 
+    def test_zip_symlink_relative_escape_flagged(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "link.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                info = zipfile.ZipInfo("link.txt")
+                info.external_attr = 0o120777 << 16
+                archive.writestr(info, "../../etc/passwd")
+            payload = archive_inspect.collect(path)
+        entry = payload["entries"][0]
+        self.assertEqual(entry["type"], "symlink")
+        self.assertEqual(entry["link_target"], "../../etc/passwd")
+        self.assertIn("link-target-escape", entry["flags"])
+        self.assertIn(
+            "link-target-escape", [issue["issue"] for issue in payload["issues"]]
+        )
+
+    def test_zip_symlink_absolute_target_flagged(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "abs.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                info = zipfile.ZipInfo("link.txt")
+                info.external_attr = 0o120777 << 16
+                archive.writestr(info, "/etc/shadow")
+            payload = archive_inspect.collect(path)
+        entry = payload["entries"][0]
+        self.assertEqual(entry["link_target"], "/etc/shadow")
+        self.assertIn("link-target-escape", entry["flags"])
+
+    def test_zip_symlink_safe_target_not_flagged(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "safe.zip"
+            with zipfile.ZipFile(path, "w") as archive:
+                info = zipfile.ZipInfo("link.txt")
+                info.external_attr = 0o120777 << 16
+                archive.writestr(info, "sub/file.txt")
+            payload = archive_inspect.collect(path)
+        entry = payload["entries"][0]
+        self.assertEqual(entry["link_target"], "sub/file.txt")
+        self.assertIn("link-entry", entry["flags"])
+        self.assertNotIn("link-target-escape", entry["flags"])
+
 
 class ArchiveErrorTests(unittest.TestCase):
     def test_malformed_zip_rejected(self) -> None:

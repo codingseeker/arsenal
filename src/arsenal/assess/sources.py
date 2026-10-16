@@ -184,6 +184,9 @@ def from_fs_info(payload: dict[str, object], origin: str) -> list[dict[str, obje
         if mode is None:
             continue
         entry_type = str(entry.get("type") or "other")
+        # Symlink permission bits are always 0777 and are ignored by the
+        # kernel, so they must not be reported as world-writable/setuid/setgid.
+        is_symlink = entry_type.startswith("symlink")
         evidence = [f"mode: {entry.get('mode')}", f"type: {entry_type}"]
         if entry.get("owner"):
             evidence.append(f"owner: {entry['owner']}")
@@ -196,7 +199,7 @@ def from_fs_info(payload: dict[str, object], origin: str) -> list[dict[str, obje
         if entry.get("symlink_target"):
             source_detail["symlink_target"] = entry["symlink_target"]
 
-        if mode & WORLD_WRITE_BIT:
+        if not is_symlink and mode & WORLD_WRITE_BIT:
             if entry_type == "directory" and not mode & STICKY_BIT:
                 findings.append(
                     schema.make_finding(
@@ -238,7 +241,7 @@ def from_fs_info(payload: dict[str, object], origin: str) -> list[dict[str, obje
                         source_detail=source_detail,
                     )
                 )
-        if mode & SETUID_BIT:
+        if not is_symlink and mode & SETUID_BIT:
             findings.append(
                 schema.make_finding(
                     source=FS_INFO_SOURCE,
@@ -257,7 +260,7 @@ def from_fs_info(payload: dict[str, object], origin: str) -> list[dict[str, obje
                     source_detail=source_detail,
                 )
             )
-        if mode & SETGID_BIT:
+        if not is_symlink and mode & SETGID_BIT:
             findings.append(
                 schema.make_finding(
                     source=FS_INFO_SOURCE,

@@ -161,6 +161,17 @@ class CollectTests(unittest.TestCase):
         self.assertIn("did not respond", payload["error"])
 
     @mock.patch.object(listening, "find_ss", return_value="/usr/sbin/ss")
+    def test_unexecutable_ss_is_reported(self, _find: mock.Mock) -> None:
+        with mock.patch.object(
+            listening,
+            "run_ss",
+            side_effect=PermissionError(13, "Permission denied"),
+        ):
+            payload = listening.collect()
+        self.assertFalse(payload["ok"])
+        self.assertIn("Permission denied", payload["error"])
+
+    @mock.patch.object(listening, "find_ss", return_value="/usr/sbin/ss")
     @mock.patch.object(
         listening,
         "run_ss",

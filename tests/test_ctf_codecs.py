@@ -90,6 +90,17 @@ class DecodeTests(unittest.TestCase):
         self.assertEqual(code, EXIT_OK)
         self.assertIn("a b&c", stdout)
 
+    def test_malformed_percent_escape_is_error(self) -> None:
+        code, stdout, stderr = run_cli(["ctf", "decode", "--scheme", "url", "%zz"])
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertEqual(stdout, "")
+        self.assertIn("percent", stderr)
+
+    def test_trailing_percent_escape_is_error(self) -> None:
+        code, _, stderr = run_cli(["ctf", "decode", "--scheme", "url", "100%"])
+        self.assertEqual(code, EXIT_ERROR)
+        self.assertIn("percent", stderr)
+
     def test_malformed_base64_is_error(self) -> None:
         code, stdout, stderr = run_cli(["ctf", "decode", "--scheme", "base64", "not!b64"])
         self.assertEqual(code, EXIT_ERROR)

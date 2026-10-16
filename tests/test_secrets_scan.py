@@ -32,6 +32,18 @@ class RuleDetectionTests(unittest.TestCase):
         self.assertEqual(finding["category"], "confirmed")
         self.assertEqual(finding["line"], 1)
 
+    def test_reports_and_redacts_every_same_rule_match_on_a_line(self) -> None:
+        content = ('a = "AKIAIOS' + 'FODNN7EXAMPL' + 'E" b = "AKIA' + 'IOSFODNN7EXA' + 'MPL2"\n')
+        with tempfile.TemporaryDirectory() as td:
+            path = _write(Path(td), "two.py", content)
+            payload = secrets_scan.collect(path)
+        findings = [f for f in payload["findings"] if f["rule"] == "aws-access-key"]
+        self.assertEqual(len(findings), 2)
+        for finding in findings:
+            self.assertIn("<redacted>", finding["snippet"])
+            self.assertNotIn(('AKIAIOSFODNN' + '7EXAMPLE'), finding["snippet"])
+            self.assertNotIn(('AKIAIOSFODNN' + '7EXAMPL2'), finding["snippet"])
+
     def test_detects_private_key_block_as_critical(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             path = _write(Path(td), "key.pem", ('-----BEGIN R' + 'SA PRIVATE K' + 'EY-----\n'))

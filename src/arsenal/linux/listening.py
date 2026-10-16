@@ -114,6 +114,8 @@ def collect(
         completed = run_ss(binary, timeout=timeout)
     except subprocess.TimeoutExpired:
         return {"ok": False, "error": f"ss did not respond within {timeout:g}s"}
+    except OSError as exc:
+        return {"ok": False, "error": f"ss failed: {exc}"}
     if completed.returncode != 0:
         detail = completed.stderr.strip() or f"exit code {completed.returncode}"
         return {"ok": False, "error": f"ss failed: {detail}"}

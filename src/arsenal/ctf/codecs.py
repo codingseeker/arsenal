@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import base64
 import binascii
+import re
 from collections.abc import Sequence
 from urllib.parse import quote, unquote
 
 from arsenal.core.errors import InputError
 
 SUPPORTED_SCHEMES = ("base64", "url", "hex")
+
+_BAD_PERCENT = re.compile("%(?![0-9A-Fa-f]{2})")
 
 
 def normalize_scheme(scheme: str) -> str:
@@ -47,6 +50,12 @@ def decode_data(scheme: str, text: str) -> bytes:
         except (binascii.Error, ValueError) as exc:
             raise InputError(f"invalid base64 input: {exc}") from None
     if name == "url":
+        bad = _BAD_PERCENT.search(text)
+        if bad is not None:
+            raise InputError(
+                "invalid URL-encoded input: malformed percent escape at "
+                f"position {bad.start()}"
+            )
         try:
             return unquote(text, errors="strict").encode("utf-8")
         except UnicodeDecodeError as exc:

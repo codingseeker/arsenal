@@ -222,6 +222,14 @@ class FilesystemSourceTests(unittest.TestCase):
                     "group": "root",
                     "error": None,
                 },
+                {
+                    "path": "/tmp/link",
+                    "mode": "0o120777",
+                    "type": "symlink",
+                    "owner": "root",
+                    "group": "root",
+                    "error": None,
+                },
                 {"path": "/tmp/missing", "error": "No such file"},
             ],
         }
@@ -234,6 +242,9 @@ class FilesystemSourceTests(unittest.TestCase):
         # Sticky world-writable directories are not flagged as world-writable.
         self.assertNotIn("world-writable-directory", by_path.get("/tmp/sticky", set()))
         self.assertIn("broken-symlink", by_path["/tmp/broken"])
+        # Symlink mode bits are meaningless and must not raise permission findings.
+        self.assertNotIn("world-writable-file", by_path["/tmp/broken"])
+        self.assertNotIn("/tmp/link", by_path)
         self.assertNotIn("/tmp/missing", by_path)
 
     def test_fs_type_flags_executables(self) -> None:
