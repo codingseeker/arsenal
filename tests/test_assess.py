@@ -239,10 +239,8 @@ class FilesystemSourceTests(unittest.TestCase):
             by_path.setdefault(item["target"], set()).add(item["category"])
         self.assertIn("world-writable-file", by_path["/tmp/open"])
         self.assertIn("setuid", by_path["/tmp/suid"])
-        # Sticky world-writable directories are not flagged as world-writable.
         self.assertNotIn("world-writable-directory", by_path.get("/tmp/sticky", set()))
         self.assertIn("broken-symlink", by_path["/tmp/broken"])
-        # Symlink mode bits are meaningless and must not raise permission findings.
         self.assertNotIn("world-writable-file", by_path["/tmp/broken"])
         self.assertNotIn("/tmp/link", by_path)
         self.assertNotIn("/tmp/missing", by_path)
@@ -599,7 +597,6 @@ class AssessCliTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             source = self._import_document(tmp, document)
             code, stdout, _ = run_cli(["assess", "--from", source, "-o", "json"])
-        # The report is produced; the failed check keeps "complete" false.
         self.assertIn(code, (EXIT_OK, EXIT_FINDINGS))
         payload = json.loads(stdout)
         self.assertFalse(payload["complete"])

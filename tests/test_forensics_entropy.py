@@ -52,9 +52,6 @@ class EntropyCoreTests(unittest.TestCase):
         self.assertGreaterEqual(result["entropy"], 7.9)
 
     def test_whole_file_is_counted_not_sampled(self) -> None:
-        # A file larger than one read chunk must still be counted fully: a
-        # uniform first chunk followed by a single repeated byte would score
-        # near 8.0 if only sampled, but drops sharply with whole-file counts.
         tmp = tempfile.mkdtemp()
         path = Path(tmp) / "mixed.bin"
         path.write_bytes(bytes(range(256)) * 8192 + b"\x00" * (2**20))

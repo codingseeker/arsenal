@@ -228,9 +228,6 @@ def _scan_text(text: str, path_str: str) -> list[dict]:
         found: list[dict] = []
         redact_values: list[str] = []
         for rule in RULES:
-            # Every occurrence matters: reporting only the first match would
-            # both miss later secrets on the same line and leave them
-            # unredacted in the shared snippet.
             for match in rule["pattern"].finditer(line):
                 redact_values.append(match.group(0))
                 found.append(

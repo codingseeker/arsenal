@@ -184,8 +184,6 @@ def from_fs_info(payload: dict[str, object], origin: str) -> list[dict[str, obje
         if mode is None:
             continue
         entry_type = str(entry.get("type") or "other")
-        # Symlink permission bits are always 0777 and are ignored by the
-        # kernel, so they must not be reported as world-writable/setuid/setgid.
         is_symlink = entry_type.startswith("symlink")
         evidence = [f"mode: {entry.get('mode')}", f"type: {entry_type}"]
         if entry.get("owner"):

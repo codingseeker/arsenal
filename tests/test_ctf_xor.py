@@ -8,7 +8,6 @@ import unittest
 from arsenal.ctf import xor
 from arsenal.core.errors import InputError
 
-# Canonical repeating-key XOR example from the classic challenge.
 CRYPTOTEXT = (
     "Burning 'em, if you ain't quick and nimble\n"
     "I go crazy when I hear a cymbal"
