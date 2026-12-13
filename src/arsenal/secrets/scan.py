@@ -6,16 +6,19 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 from pathlib import Path
 
-from arsenal.core.errors import InputError
+from arsenal.core.errors import InputError, UsageError
 
 DEFAULT_MAX_FILE_SIZE = 1_048_576
 MAX_FILE_SIZE_HARD_CAP = 268_435_456
 DEFAULT_MAX_RESULTS = 200
 MAX_RESULTS_HARD_CAP = 10_000
 SNIPPET_LIMIT = 200
+GIT_DIFF_TIMEOUT_SECONDS = 30.0
 
 SEVERITY_ORDER = ("low", "medium", "high", "critical")
 DEFAULT_MIN_SEVERITY = "low"
@@ -222,49 +225,54 @@ def _redacted_snippet(line: str, values: list[str]) -> str:
     return text
 
 
+def _scan_line(line: str, line_number: int, path_str: str) -> list[dict]:
+    """Scan a single line of text and return redacted finding dicts."""
+    found: list[dict] = []
+    redact_values: list[str] = []
+    for rule in RULES:
+        for match in rule["pattern"].finditer(line):
+            redact_values.append(match.group(0))
+            found.append(
+                {
+                    "path": path_str,
+                    "line": line_number,
+                    "column": match.start() + 1,
+                    "rule": rule["id"],
+                    "severity": rule["severity"],
+                    "category": rule["category"],
+                    "description": rule["description"],
+                    "snippet": None,
+                }
+            )
+    for value in _candidate_values(line):
+        if _is_high_entropy(value):
+            redact_values.append(value)
+            found.append(
+                {
+                    "path": path_str,
+                    "line": line_number,
+                    "column": line.find(value) + 1,
+                    "rule": "high-entropy",
+                    "severity": "low",
+                    "category": "candidate",
+                    "description": (
+                        "High-entropy value; possible secret "
+                        "(not a confirmed pattern)"
+                    ),
+                    "snippet": None,
+                }
+            )
+    if found:
+        snippet = _redacted_snippet(line, redact_values)
+        for entry in found:
+            entry["snippet"] = snippet
+    return found
+
+
 def _scan_text(text: str, path_str: str) -> list[dict]:
     findings: list[dict] = []
     for line_number, line in enumerate(text.splitlines(), start=1):
-        found: list[dict] = []
-        redact_values: list[str] = []
-        for rule in RULES:
-            for match in rule["pattern"].finditer(line):
-                redact_values.append(match.group(0))
-                found.append(
-                    {
-                        "path": path_str,
-                        "line": line_number,
-                        "column": match.start() + 1,
-                        "rule": rule["id"],
-                        "severity": rule["severity"],
-                        "category": rule["category"],
-                        "description": rule["description"],
-                        "snippet": None,
-                    }
-                )
-        for value in _candidate_values(line):
-            if _is_high_entropy(value):
-                redact_values.append(value)
-                found.append(
-                    {
-                        "path": path_str,
-                        "line": line_number,
-                        "column": line.find(value) + 1,
-                        "rule": "high-entropy",
-                        "severity": "low",
-                        "category": "candidate",
-                        "description": (
-                            "High-entropy value; possible secret "
-                            "(not a confirmed pattern)"
-                        ),
-                        "snippet": None,
-                    }
-                )
-        if found:
-            snippet = _redacted_snippet(line, redact_values)
-            for entry in found:
-                entry["snippet"] = snippet
-            findings.extend(found)
+        findings.extend(_scan_line(line, line_number, path_str))
     return findings
 
 
@@ -547,18 +555,30 @@ def _write_baseline_atomic(path: Path, document: dict) -> None:
                 pass
 
 
-def collect(
-    target: Path,
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_GIT_SIMPLE_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    '"': '"',
+}
+
+
+def _validate_scan_options(
     *,
-    excludes: tuple[str, ...] = (),
-    max_size: int = DEFAULT_MAX_FILE_SIZE,
-    max_results: int = DEFAULT_MAX_RESULTS,
-    min_severity: str = DEFAULT_MIN_SEVERITY,
-    fail_on: str = DEFAULT_FAIL_ON,
-    baseline: Path | None = None,
-    update_baseline: Path | None = None,
-    allowlist: Path | None = None,
-) -> dict:
+    max_size: int,
+    max_results: int,
+    min_severity: str,
+    fail_on: str,
+    baseline: Path | None,
+    update_baseline: Path | None,
+    excludes: tuple[str, ...],
+) -> tuple[int, int, tuple[str, ...], tuple[tuple[str, str, str], ...]]:
     if min_severity not in SEVERITY_ORDER:
         raise InputError(
             f"invalid minimum severity: {min_severity} "
@@ -573,50 +593,34 @@ def collect(
         raise InputError(
             "use either --baseline or --update-baseline, not both"
         )
-    if not target.is_file() and not target.is_dir():
-        raise InputError(f"path does not exist: {target}")
-    max_size = _clamp(max_size, 1, MAX_FILE_SIZE_HARD_CAP)
-    max_results = _clamp(max_results, 1, MAX_RESULTS_HARD_CAP)
-    excludes = tuple(excludes)
-    baseline_entries = _load_baseline(baseline) if baseline is not None else ()
-    allowlist_entries = _load_allowlist(allowlist) if allowlist is not None else ()
-    root = target if target.is_dir() else target.parent
-    all_findings: list[dict] = []
-    errors: list[dict] = []
-    files_scanned = 0
-    skipped_binary = 0
-    skipped_oversize = 0
-    truncated = False
-    for path in _iter_targets(target, excludes):
-        if truncated:
-            break
-        try:
-            size = _file_size(path)
-        except OSError as exc:
-            errors.append({"path": str(path), "message": str(exc)})
-            continue
-        if size > max_size:
-            skipped_oversize += 1
-            continue
-        try:
-            data = _read_bytes(path)
-        except OSError as exc:
-            errors.append({"path": str(path), "message": str(exc)})
-            continue
-        if _looks_binary(data):
-            skipped_binary += 1
-            continue
-        files_scanned += 1
-        text = data.decode("utf-8", errors="replace")
-        for finding in _scan_text(text, str(path)):
-            all_findings.append(finding)
-            if len(all_findings) >= max_results:
-                truncated = True
-                break
-        if truncated:
-            break
-    for finding in all_findings:
-        finding["rel_path"] = _relative_path(Path(finding["path"]), root)
+    return (
+        _clamp(max_size, 1, MAX_FILE_SIZE_HARD_CAP),
+        _clamp(max_results, 1, MAX_RESULTS_HARD_CAP),
+        tuple(excludes),
+        _load_baseline(baseline) if baseline is not None else (),
+    )
+
+
+def _build_scan_payload(
+    *,
+    target_label: str,
+    files_scanned: int,
+    skipped_binary: int,
+    skipped_oversize: int,
+    all_findings: list[dict],
+    errors: list[dict],
+    truncated: bool,
+    excludes: tuple[str, ...],
+    max_size: int,
+    max_results: int,
+    min_severity: str,
+    fail_on: str,
+    baseline: Path | None,
+    update_baseline: Path | None,
+    allowlist: Path | None,
+    baseline_entries: tuple[tuple[str, str, str], ...],
+    allowlist_entries: tuple[tuple[str, str, int | None, str], ...],
+) -> dict:
     _enrich_findings(all_findings)
     finding_fingerprints = {finding["fingerprint"] for finding in all_findings}
     known_entries = {
@@ -710,7 +714,7 @@ def collect(
     return {
         "ok": True,
         "command": "secrets scan",
-        "target": str(target),
+        "target": target_label,
         "files_scanned": files_scanned,
         "files_skipped": skipped_binary + skipped_oversize,
         "skipped_binary": skipped_binary,
@@ -747,3 +751,309 @@ def collect(
         },
         "note": note,
     }
+
+
+def _unquote_git_path(quoted: str) -> str:
+    """Decode a C-quoted Git diff path into a UTF-8 string."""
+    raw = bytearray()
+    index = 0
+    length = len(quoted)
+    while index < length:
+        char = quoted[index]
+        if char != "\\" or index + 1 >= length:
+            raw.extend(char.encode("utf-8"))
+            index += 1
+            continue
+        nxt = quoted[index + 1]
+        if nxt in _GIT_SIMPLE_ESCAPES:
+            raw.extend(_GIT_SIMPLE_ESCAPES[nxt].encode("utf-8"))
+            index += 2
+            continue
+        octal = quoted[index + 1 : index + 4]
+        if len(octal) == 3 and all(ch in "01234567" for ch in octal):
+            raw.append(int(octal, 8))
+            index += 4
+            continue
+        raw.extend(nxt.encode("utf-8"))
+        index += 2
+    return raw.decode("utf-8", errors="replace")
+
+
+def _parse_diff_target_path(line: str) -> str | None:
+    """Extract a normalized target relative path from a `+++ ` diff header."""
+    raw = line[4:]
+    if raw == "/dev/null":
+        return None
+    if raw.startswith('"') and raw.endswith('"') and len(raw) >= 2:
+        raw = _unquote_git_path(raw[1:-1])
+    if raw.startswith("b/"):
+        raw = raw[2:]
+    return _normalize_slashes(raw)
+
+
+def _path_excluded(rel_path: str, excludes: tuple[str, ...]) -> bool:
+    if not excludes:
+        return False
+    parts = rel_path.split("/")
+    return any(
+        fnmatch.fnmatch(rel_path, pattern)
+        or any(fnmatch.fnmatch(part, pattern) for part in parts)
+        for pattern in excludes
+    )
+
+
+def parse_unified_diff(
+    diff_text: str,
+    *,
+    excludes: tuple[str, ...] = (),
+) -> tuple[list[tuple[str, int, str]], int, int]:
+    """Parse unified diff text into added `(rel_path, line_number, text)` entries.
+
+    Returns `(additions, files_scanned, skipped_binary)`. Deletions (`/dev/null`)
+    and binary diff notices are excluded from `additions`.
+    """
+    additions: list[tuple[str, int, str]] = []
+    scanned_files: set[str] = set()
+    skipped_binary = 0
+    current_path: str | None = None
+    new_line = 0
+    remaining_new = 0
+
+    for line in diff_text.splitlines():
+        if remaining_new > 0:
+            if line.startswith("+"):
+                if current_path is not None:
+                    additions.append((current_path, new_line, line[1:]))
+                new_line += 1
+                remaining_new -= 1
+                continue
+            if line.startswith(" "):
+                new_line += 1
+                remaining_new -= 1
+                continue
+            if line.startswith("-") or line.startswith("\\"):
+                continue
+            remaining_new = 0
+
+        if line.startswith("diff --git "):
+            current_path = None
+        elif line.startswith("+++ "):
+            parsed = _parse_diff_target_path(line)
+            if parsed is None or _path_excluded(parsed, excludes):
+                current_path = None
+            else:
+                current_path = parsed
+                scanned_files.add(current_path)
+        elif line.startswith("Binary files ") and line.endswith(" differ"):
+            current_path = None
+            if not line.endswith(" and /dev/null differ"):
+                skipped_binary += 1
+        elif line == "GIT binary patch":
+            if current_path is not None:
+                scanned_files.discard(current_path)
+                current_path = None
+            skipped_binary += 1
+        elif line.startswith("@@ "):
+            match = _HUNK_HEADER_RE.match(line)
+            if match is not None:
+                new_line = int(match.group(1))
+                remaining_new = (
+                    int(match.group(2)) if match.group(2) is not None else 1
+                )
+
+    return additions, len(scanned_files), skipped_binary
+
+
+def _run_git_diff(
+    *,
+    staged: bool,
+    diff_ref: str | None,
+    cwd: Path | None = None,
+    timeout: float = GIT_DIFF_TIMEOUT_SECONDS,
+) -> str:
+    """Invoke `git diff` safely with explicit arguments and return decoded stdout."""
+    git_binary = shutil.which("git")
+    if git_binary is None:
+        raise InputError("git executable not found on PATH")
+    args = [git_binary, "diff"]
+    if staged:
+        args.append("--cached")
+    args.extend(["--unified=0", "--no-color"])
+    if diff_ref is not None:
+        args.append(diff_ref)
+    try:
+        completed = subprocess.run(
+            args,
+            cwd=str(cwd) if cwd is not None else None,
+            capture_output=True,
+            text=False,
+            timeout=timeout,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise InputError(f"git diff did not respond within {timeout:g}s") from None
+    except OSError as exc:
+        raise InputError(f"git diff failed: {exc}") from None
+    if completed.returncode != 0:
+        detail = completed.stderr.decode("utf-8", errors="replace").strip()
+        raise InputError(
+            f"git diff failed: {detail or f'exit code {completed.returncode}'}"
+        )
+    return completed.stdout.decode("utf-8", errors="replace")
+
+
+def collect_git_diff(
+    *,
+    staged: bool = False,
+    diff_ref: str | None = None,
+    cwd: Path | None = None,
+    timeout: float = GIT_DIFF_TIMEOUT_SECONDS,
+    excludes: tuple[str, ...] = (),
+    max_size: int = DEFAULT_MAX_FILE_SIZE,
+    max_results: int = DEFAULT_MAX_RESULTS,
+    min_severity: str = DEFAULT_MIN_SEVERITY,
+    fail_on: str = DEFAULT_FAIL_ON,
+    baseline: Path | None = None,
+    update_baseline: Path | None = None,
+    allowlist: Path | None = None,
+) -> dict:
+    """Scan added lines from staged Git changes or a Git ref/range diff."""
+    if staged and diff_ref is not None:
+        raise UsageError("use either --staged or --diff, not both")
+    if not staged and diff_ref is None:
+        raise UsageError("provide either --staged or --diff REF")
+    if diff_ref is not None:
+        diff_ref = diff_ref.strip()
+        if not diff_ref:
+            raise UsageError("--diff requires a non-empty Git ref or range")
+        if diff_ref.startswith("-"):
+            raise UsageError(f"invalid Git ref: {diff_ref!r}")
+    max_size, max_results, excludes, baseline_entries = _validate_scan_options(
+        max_size=max_size,
+        max_results=max_results,
+        min_severity=min_severity,
+        fail_on=fail_on,
+        baseline=baseline,
+        update_baseline=update_baseline,
+        excludes=excludes,
+    )
+    allowlist_entries = _load_allowlist(allowlist) if allowlist is not None else ()
+    diff_text = _run_git_diff(
+        staged=staged, diff_ref=diff_ref, cwd=cwd, timeout=timeout
+    )
+    additions, files_scanned, skipped_binary = parse_unified_diff(
+        diff_text, excludes=excludes
+    )
+    all_findings: list[dict] = []
+    truncated = False
+    for rel_path, line_number, line_text in additions:
+        for finding in _scan_line(line_text, line_number, rel_path):
+            finding["rel_path"] = rel_path
+            all_findings.append(finding)
+            if len(all_findings) >= max_results:
+                truncated = True
+                break
+        if truncated:
+            break
+    target_label = "staged" if staged else f"diff:{diff_ref}"
+    return _build_scan_payload(
+        target_label=target_label,
+        files_scanned=files_scanned,
+        skipped_binary=skipped_binary,
+        skipped_oversize=0,
+        all_findings=all_findings,
+        errors=[],
+        truncated=truncated,
+        excludes=excludes,
+        max_size=max_size,
+        max_results=max_results,
+        min_severity=min_severity,
+        fail_on=fail_on,
+        baseline=baseline,
+        update_baseline=update_baseline,
+        allowlist=allowlist,
+        baseline_entries=baseline_entries,
+        allowlist_entries=allowlist_entries,
+    )
+
+
+def collect(
+    target: Path,
+    *,
+    excludes: tuple[str, ...] = (),
+    max_size: int = DEFAULT_MAX_FILE_SIZE,
+    max_results: int = DEFAULT_MAX_RESULTS,
+    min_severity: str = DEFAULT_MIN_SEVERITY,
+    fail_on: str = DEFAULT_FAIL_ON,
+    baseline: Path | None = None,
+    update_baseline: Path | None = None,
+    allowlist: Path | None = None,
+) -> dict:
+    max_size, max_results, excludes, baseline_entries = _validate_scan_options(
+        max_size=max_size,
+        max_results=max_results,
+        min_severity=min_severity,
+        fail_on=fail_on,
+        baseline=baseline,
+        update_baseline=update_baseline,
+        excludes=excludes,
+    )
+    if not target.is_file() and not target.is_dir():
+        raise InputError(f"path does not exist: {target}")
+    allowlist_entries = _load_allowlist(allowlist) if allowlist is not None else ()
+    root = target if target.is_dir() else target.parent
+    all_findings: list[dict] = []
+    errors: list[dict] = []
+    files_scanned = 0
+    skipped_binary = 0
+    skipped_oversize = 0
+    truncated = False
+    for path in _iter_targets(target, excludes):
+        if truncated:
+            break
+        try:
+            size = _file_size(path)
+        except OSError as exc:
+            errors.append({"path": str(path), "message": str(exc)})
+            continue
+        if size > max_size:
+            skipped_oversize += 1
+            continue
+        try:
+            data = _read_bytes(path)
+        except OSError as exc:
+            errors.append({"path": str(path), "message": str(exc)})
+            continue
+        if _looks_binary(data):
+            skipped_binary += 1
+            continue
+        files_scanned += 1
+        text = data.decode("utf-8", errors="replace")
+        for finding in _scan_text(text, str(path)):
+            all_findings.append(finding)
+            if len(all_findings) >= max_results:
+                truncated = True
+                break
+        if truncated:
+            break
+    for finding in all_findings:
+        finding["rel_path"] = _relative_path(Path(finding["path"]), root)
+    return _build_scan_payload(
+        target_label=str(target),
+        files_scanned=files_scanned,
+        skipped_binary=skipped_binary,
+        skipped_oversize=skipped_oversize,
+        all_findings=all_findings,
+        errors=errors,
+        truncated=truncated,
+        excludes=excludes,
+        max_size=max_size,
+        max_results=max_results,
+        min_severity=min_severity,
+        fail_on=fail_on,
+        baseline=baseline,
+        update_baseline=update_baseline,
+        allowlist=allowlist,
+        baseline_entries=baseline_entries,
+        allowlist_entries=allowlist_entries,
+    )

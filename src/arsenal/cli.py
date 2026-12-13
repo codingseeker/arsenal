@@ -851,18 +851,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     scan_parser = secrets_subparsers.add_parser(
         "scan",
-        help="scan a file or directory for likely secrets",
+        help="scan a file, directory, or Git diff for likely secrets",
         description=(
-            "Scan a single file or a directory tree for confirmed secret "
-            "patterns and high-entropy candidates. Findings are labelled "
+            "Scan a file, directory tree, or Git diff additions for confirmed "
+            "secret patterns and high-entropy candidates. Findings are labelled "
             "confirmed or candidate; matched values never appear in output."
         ),
     )
     scan_parser.add_argument(
         "target",
+        nargs="?",
         type=Path,
+        default=None,
         metavar="PATH",
-        help="file or directory to scan",
+        help="file or directory to scan (omit when using --staged or --diff)",
+    )
+    git_group = scan_parser.add_mutually_exclusive_group()
+    git_group.add_argument(
+        "--staged",
+        action="store_true",
+        default=False,
+        help="scan staged Git additions via git diff --cached",
+    )
+    git_group.add_argument(
+        "--diff",
+        dest="diff_ref",
+        default=None,
+        metavar="REF",
+        help="scan additions against a Git ref or range via git diff REF",
     )
     scan_parser.add_argument(
         "--exclude",
@@ -2315,17 +2331,35 @@ def _render_secrets_scan_text(payload: dict) -> str:
 
 
 def _run_secrets_scan(args: argparse.Namespace, output_format: str) -> int:
-    payload = secrets_scan.collect(
-        args.target,
-        excludes=tuple(args.excludes or ()),
-        max_size=args.max_size,
-        max_results=args.max_results,
-        min_severity=args.min_severity,
-        fail_on=args.fail_on,
-        baseline=args.baseline,
-        update_baseline=args.update_baseline,
-        allowlist=args.allowlist,
-    )
+    if args.staged or args.diff_ref is not None:
+        if args.target is not None:
+            raise UsageError("cannot combine PATH target with --staged or --diff")
+        payload = secrets_scan.collect_git_diff(
+            staged=args.staged,
+            diff_ref=args.diff_ref,
+            excludes=tuple(args.excludes or ()),
+            max_size=args.max_size,
+            max_results=args.max_results,
+            min_severity=args.min_severity,
+            fail_on=args.fail_on,
+            baseline=args.baseline,
+            update_baseline=args.update_baseline,
+            allowlist=args.allowlist,
+        )
+    else:
+        if args.target is None:
+            raise UsageError("provide a PATH target, --staged, or --diff REF")
+        payload = secrets_scan.collect(
+            args.target,
+            excludes=tuple(args.excludes or ()),
+            max_size=args.max_size,
+            max_results=args.max_results,
+            min_severity=args.min_severity,
+            fail_on=args.fail_on,
+            baseline=args.baseline,
+            update_baseline=args.update_baseline,
+            allowlist=args.allowlist,
+        )
     for error in payload["errors"]:
         get_logger().warning(
             "unable to scan %s: %s", error["path"], error["message"]

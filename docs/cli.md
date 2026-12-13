@@ -678,14 +678,19 @@ See *Release decisions* below for ZIP symlink handling.
 
 ## Secret detection (`secrets`)
 
-### `arsenal secrets scan TARGET`
+### `arsenal secrets scan [TARGET]`
 
-Scan a file or directory for likely secrets. Findings are redacted in both
-terminal and JSON output.
+Scan a file, directory, or Git diff additions for likely secrets. Findings are
+redacted in both terminal and JSON output.
+
+Provide either a `TARGET` path, `--staged` (staged additions via
+`git diff --cached`), or `--diff REF` (additions against a Git ref or range).
 
 | Option | Description |
 | ------ | ----------- |
-| `--exclude PATTERN` | Skip directories whose name or fnmatch pattern matches (repeatable). |
+| `--staged` | Scan staged Git additions (`git diff --cached --unified=0 --no-color`). |
+| `--diff REF` | Scan additions against a Git ref or range (`git diff --unified=0 --no-color REF`). |
+| `--exclude PATTERN` | Skip directories or diff paths whose name or fnmatch pattern matches (repeatable). |
 | `--max-size BYTES` | Skip files larger than BYTES (default 1 MiB). |
 | `--max-results N` | Stop after N findings (default 200). |
 | `--min-severity LEVEL` | Report only findings at or above `low`/`medium`/`high`/`critical` (default `low`). |
@@ -705,8 +710,14 @@ shown 1 (confirmed 1, candidates 0)
 Scan completed. Absence of findings does not prove that a file is free of secrets.
 ```
 
+```bash
+arsenal secrets scan --staged
+arsenal secrets scan --diff main..HEAD --fail-on high
+```
+
 Exit: `0`, or `5` when a reported finding is at or above `--fail-on`.
-Malformed baseline/allowlist documents and unreadable targets exit `1`.
+Conflicting or missing target/Git flags exit `2`. Malformed baseline/allowlist
+documents, unreadable targets, and Git diff failures exit `1`.
 
 ---
 

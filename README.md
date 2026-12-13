@@ -59,7 +59,8 @@ Highlights:
   shared severity scale, deduplicates by a deterministic fingerprint, and exits
   `5` when a finding reaches `--fail-on`.
 - `secrets scan` supports baseline comparison, allowlists, severity filters,
-  and a findings exit code; snippets are redacted.
+  Git diff scanning (`--staged`, `--diff`), and a findings exit code; snippets
+  are redacted.
 - `archive inspect` is metadata-only, supports nested ZIP/TAR containers, and
   flags traversal, absolute paths, links, duplicates, and compression bombs.
 - `http security` follows same-host redirects by default, stops and reports
