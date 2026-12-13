@@ -6,7 +6,8 @@ import json
 import unittest
 
 from arsenal.ctf import xor
-from arsenal.core.errors import InputError
+from arsenal.core.errors import EXIT_ERROR, EXIT_OK, EXIT_USAGE, InputError
+from tests.support import run_cli
 
 CRYPTOTEXT = (
     "Burning 'em, if you ain't quick and nimble\n"
@@ -103,6 +104,63 @@ class XorCollectTests(unittest.TestCase):
     def test_empty_input_raises(self) -> None:
         with self.assertRaises(InputError):
             xor.repeating_xor(b"", b"ICE")
+
+
+class XorBruteforceTests(unittest.TestCase):
+    def test_recovers_single_byte_key_from_english_plaintext(self) -> None:
+        plaintext = b"Cooking MC's like a pound of bacon"
+        ciphertext = xor.repeating_xor(plaintext, b"\x58")
+        candidates = xor.bruteforce_single_byte(ciphertext, top=5)
+        self.assertEqual(len(candidates), 5)
+        top_hit = candidates[0]
+        self.assertEqual(top_hit["key_hex"], "58")
+        self.assertEqual(top_hit["key_char"], "X")
+        self.assertGreater(top_hit["printable_ratio"], 0.99)
+        self.assertIn("Cooking MC's", top_hit["preview"])
+
+    def test_top_limit_is_bounded_and_validated(self) -> None:
+        ciphertext = xor.repeating_xor(b"hello world", b"\x2a")
+        self.assertEqual(len(xor.bruteforce_single_byte(ciphertext, top=3)), 3)
+        self.assertEqual(len(xor.bruteforce_single_byte(ciphertext, top=999)), 256)
+        with self.assertRaises(InputError):
+            xor.bruteforce_single_byte(ciphertext, top=0)
+
+    def test_cli_bruteforce_json_and_text_and_usage_errors(self) -> None:
+        plaintext = b"The quick brown fox jumps over the lazy dog"
+        cipher_hex = xor.repeating_xor(plaintext, b"\x37").hex()
+
+        code, stdout, stderr = run_cli(
+            ["ctf", "xor", "--bruteforce", "--hex", "--top", "3", cipher_hex, "--format", "json"]
+        )
+        self.assertEqual(code, EXIT_OK, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["operation"], "xor-bruteforce")
+        self.assertEqual(payload["top"], 3)
+        self.assertEqual(payload["results"][0]["candidates"][0]["key_hex"], "37")
+
+        code_txt, stdout_txt, _ = run_cli(
+            ["ctf", "xor", "--bruteforce", "--hex", cipher_hex]
+        )
+        self.assertEqual(code_txt, EXIT_OK)
+        self.assertIn("0x37", stdout_txt)
+
+        code_conflict, _, _ = run_cli(
+            ["ctf", "xor", "--bruteforce", "--key", "X", cipher_hex]
+        )
+        self.assertEqual(code_conflict, EXIT_USAGE)
+
+        code_keyhex, _, _ = run_cli(
+            ["ctf", "xor", "--bruteforce", "--key-hex", cipher_hex]
+        )
+        self.assertEqual(code_keyhex, EXIT_USAGE)
+
+        code_neither, _, _ = run_cli(["ctf", "xor", "hello"])
+        self.assertEqual(code_neither, EXIT_USAGE)
+
+        code_badhex, _, _ = run_cli(
+            ["ctf", "xor", "--bruteforce", "--hex", "zzzz"]
+        )
+        self.assertEqual(code_badhex, EXIT_ERROR)
 
 
 if __name__ == "__main__":

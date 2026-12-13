@@ -37,6 +37,11 @@ CORE_COMMANDS: tuple[CommandInfo, ...] = (
         "Run a unified, read-only security assessment.",
         True,
     ),
+    CommandInfo(
+        "completions",
+        "Generate shell completion scripts.",
+        True,
+    ),
 )
 
 CATEGORIES: tuple[Category, ...] = (
@@ -82,7 +87,11 @@ CATEGORIES: tuple[Category, ...] = (
                 "Classify hostnames against a scope.",
                 True,
             ),
-            CommandInfo("subdomains", "Enumerate subdomains from public sources."),
+            CommandInfo(
+                "subdomains",
+                "Enumerate subdomains via Certificate Transparency or DNS wordlists.",
+                True,
+            ),
             CommandInfo(
                 "urlparts",
                 "Analyze URLs and query strings without network access.",
@@ -91,6 +100,11 @@ CATEGORIES: tuple[Category, ...] = (
             CommandInfo(
                 "urls",
                 "Normalize, filter, and deduplicate URL lists.",
+                True,
+            ),
+            CommandInfo(
+                "well-known",
+                "Fetch and parse robots.txt, sitemap.xml, and security.txt.",
                 True,
             ),
         ),
@@ -125,7 +139,12 @@ CATEGORIES: tuple[Category, ...] = (
             ),
             CommandInfo(
                 "xor",
-                "Apply repeating-key XOR with a supplied key.",
+                "Apply repeating-key XOR or single-byte brute-force.",
+                True,
+            ),
+            CommandInfo(
+                "jwt",
+                "Decode and inspect a JWT offline.",
                 True,
             ),
         ),
@@ -143,6 +162,11 @@ CATEGORIES: tuple[Category, ...] = (
             CommandInfo(
                 "tree",
                 "Enumerate a directory tree within explicit limits.",
+                True,
+            ),
+            CommandInfo(
+                "timeline",
+                "List recently modified or changed files within limits.",
                 True,
             ),
             CommandInfo(
@@ -174,6 +198,11 @@ CATEGORIES: tuple[Category, ...] = (
                 "Extract printable strings from files.",
                 True,
             ),
+            CommandInfo(
+                "meta",
+                "Inspect PNG, JPEG, and PDF metadata safely.",
+                True,
+            ),
         ),
     ),
     Category(
@@ -194,6 +223,11 @@ CATEGORIES: tuple[Category, ...] = (
             CommandInfo(
                 "listening",
                 "List locally listening TCP and UDP sockets.",
+                True,
+            ),
+            CommandInfo(
+                "perms",
+                "Run bounded privilege-escalation permission hygiene checks.",
                 True,
             ),
         ),
@@ -223,6 +257,11 @@ CATEGORIES: tuple[Category, ...] = (
             CommandInfo(
                 "scan",
                 "Scan files for likely secrets and high-entropy candidates.",
+                True,
+            ),
+            CommandInfo(
+                "install-hook",
+                "Install a Git pre-commit hook for staged secret scanning.",
                 True,
             ),
         ),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -10,6 +11,7 @@ from pathlib import Path
 from arsenal import catalog
 from arsenal.archive import inspect as archive_inspect
 from arsenal.assess import report as assess_report
+from arsenal.core import completions, sarif
 from arsenal.core.config import Config, load_config, resolve_config_path
 from arsenal.core.errors import (
     EXIT_CONFIG,
@@ -26,10 +28,12 @@ from arsenal.core.logging import configure_logging, get_logger
 from arsenal.core.output import (
     JSON,
     PLAIN,
+    SARIF,
     TERMINAL,
     emit,
     emit_bytes,
     emit_error,
+    emit_text,
     format_kv,
     format_table,
     heading,
@@ -43,15 +47,19 @@ from arsenal.core.output import (
 from arsenal.ctf import codecs as ctf_codecs
 from arsenal.ctf import hashing as ctf_hashing
 from arsenal.ctf import identify as ctf_identify
+from arsenal.ctf import jwt as ctf_jwt
 from arsenal.ctf import xor as ctf_xor
 from arsenal.forensics import entropy as forensics_entropy
 from arsenal.forensics import hexdump as forensics_hexdump
+from arsenal.forensics import meta as forensics_meta
 from arsenal.forensics import strings as forensics_strings
 from arsenal.fs import filetype as fs_filetype
 from arsenal.fs import info as fs_info
+from arsenal.fs import timeline as fs_timeline
 from arsenal.fs import tree as fs_tree
 from arsenal.linux import disk as linux_disk
 from arsenal.linux import listening as linux_listening
+from arsenal.linux import perms as linux_perms
 from arsenal.linux import sysinfo as linux_sysinfo
 from arsenal.recon import cookies as recon_cookies
 from arsenal.recon import headers as recon_headers
@@ -61,8 +69,11 @@ from arsenal.recon import js as recon_js
 from arsenal.recon import normalize as recon_normalize
 from arsenal.recon import resolve as recon_resolve
 from arsenal.recon import scope as recon_scope
+from arsenal.recon import subdomains as recon_subdomains
 from arsenal.recon import urlparts as recon_urlparts
 from arsenal.recon import urls as recon_urls
+from arsenal.recon import well_known as recon_well_known
+from arsenal.secrets import hook as secrets_hook
 from arsenal.secrets import scan as secrets_scan
 from arsenal.recon.http import (
     DEFAULT_DELAY as HTTP_DEFAULT_DELAY,
@@ -97,8 +108,12 @@ _ERROR_TYPES = {
 
 
 def _add_output_flag(
-    parser: argparse.ArgumentParser, *, suppress: bool = True
+    parser: argparse.ArgumentParser,
+    *,
+    suppress: bool = True,
+    allow_sarif: bool = False,
 ) -> None:
+    formats = "terminal, plain, json, or sarif" if allow_sarif else "terminal, plain, or json"
     parser.add_argument(
         "--output",
         "-o",
@@ -107,7 +122,7 @@ def _add_output_flag(
         dest="output_format",
         default=argparse.SUPPRESS if suppress else None,
         metavar="FORMAT",
-        help="output format: terminal, plain, or json (overrides configuration)",
+        help=f"output format: {formats} (overrides configuration)",
     )
 
 
@@ -163,6 +178,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_output_flag(list_parser)
 
+    completions_parser = subparsers.add_parser(
+        "completions",
+        help="generate shell completion scripts",
+        description=(
+            "Generate a static shell completion script from the CLI parser "
+            "tree for bash, zsh, or fish."
+        ),
+    )
+    completions_parser.add_argument(
+        "shell",
+        metavar="SHELL",
+        help="target shell: bash, zsh, or fish",
+    )
+
     linux_parser = subparsers.add_parser(
         "linux",
         help="everyday Linux utilities",
@@ -208,6 +237,48 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     _add_output_flag(listening_parser)
+
+    perms_parser = linux_subparsers.add_parser(
+        "perms",
+        help="run bounded privilege-escalation permission hygiene checks",
+        description=(
+            "Read-only checks for world-writable PATH directories, SUID/SGID "
+            "binaries under bounded roots, and world-writable cron/systemd files."
+        ),
+    )
+    perms_parser.add_argument(
+        "--path",
+        dest="path_dirs",
+        action="append",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="directory to check instead of $PATH (repeatable)",
+    )
+    perms_parser.add_argument(
+        "--roots",
+        dest="roots",
+        nargs="+",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help="root directories to scan for SUID/SGID binaries (defaults to bounded system bin/opt dirs)",
+    )
+    perms_parser.add_argument(
+        "--max-depth",
+        type=int,
+        default=linux_perms.DEFAULT_MAX_DEPTH,
+        metavar="N",
+        help=f"maximum directory depth (default {linux_perms.DEFAULT_MAX_DEPTH}, max {linux_perms.MAX_DEPTH_HARD_CAP})",
+    )
+    perms_parser.add_argument(
+        "--max-entries",
+        type=int,
+        default=linux_perms.DEFAULT_MAX_ENTRIES,
+        metavar="N",
+        help=f"maximum entries per check group (default {linux_perms.DEFAULT_MAX_ENTRIES}, max {linux_perms.MAX_ENTRIES_HARD_CAP})",
+    )
+    _add_output_flag(perms_parser)
 
     recon_parser = subparsers.add_parser(
         "recon",
@@ -515,6 +586,120 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_output_flag(indicators_parser)
 
+    subdomains_parser = recon_subparsers.add_parser(
+        "subdomains",
+        help="enumerate subdomains via CT logs or DNS wordlists",
+        description=(
+            "Enumerate subdomains for a target domain using passive "
+            "Certificate Transparency logs (--passive) and/or bounded active "
+            "DNS wordlist resolution (--wordlist)."
+        ),
+    )
+    subdomains_parser.add_argument(
+        "domain",
+        metavar="DOMAIN",
+        help="target domain to enumerate",
+    )
+    subdomains_parser.add_argument(
+        "--passive",
+        action="store_true",
+        default=False,
+        help="query Certificate Transparency logs (crt.sh)",
+    )
+    subdomains_parser.add_argument(
+        "--wordlist",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="resolve subdomain labels from FILE concurrently",
+    )
+    subdomains_parser.add_argument(
+        "--scope",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="optional scope file to filter discovered hostnames",
+    )
+    subdomains_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=recon_subdomains.DEFAULT_TIMEOUT,
+        metavar="SECONDS",
+        help=(
+            f"request/lookup timeout (default {recon_subdomains.DEFAULT_TIMEOUT:g}, "
+            f"max {recon_subdomains.MAX_TIMEOUT:g})"
+        ),
+    )
+    subdomains_parser.add_argument(
+        "--workers",
+        type=int,
+        default=recon_subdomains.DEFAULT_WORKERS,
+        metavar="N",
+        help=(
+            f"concurrent DNS workers for --wordlist "
+            f"(default {recon_subdomains.DEFAULT_WORKERS}, max {recon_subdomains.MAX_WORKERS})"
+        ),
+    )
+    subdomains_parser.add_argument(
+        "--limit",
+        type=int,
+        default=recon_subdomains.DEFAULT_LIMIT,
+        metavar="N",
+        help=(
+            f"maximum candidates/results "
+            f"(default {recon_subdomains.DEFAULT_LIMIT}, max {recon_subdomains.MAX_LIMIT})"
+        ),
+    )
+    _add_output_flag(subdomains_parser)
+
+    well_known_parser = recon_subparsers.add_parser(
+        "well-known",
+        help="fetch and parse robots.txt, sitemap.xml, and security.txt",
+        description=(
+            "Fetch and parse /robots.txt, /sitemap.xml, and "
+            "/.well-known/security.txt with strict timeouts, bounded reads, "
+            "and no cross-host redirects by default."
+        ),
+    )
+    well_known_parser.add_argument(
+        "target",
+        metavar="TARGET",
+        help="target URL or hostname",
+    )
+    well_known_parser.add_argument(
+        "--scheme",
+        choices=("http", "https"),
+        default="https",
+        help="scheme to use when TARGET is a bare hostname (default https)",
+    )
+    well_known_parser.add_argument(
+        "--timeout",
+        type=float,
+        default=recon_well_known.DEFAULT_TIMEOUT,
+        metavar="SECONDS",
+        help=(
+            f"per-request timeout (default {recon_well_known.DEFAULT_TIMEOUT:g}, "
+            f"max {recon_well_known.MAX_TIMEOUT:g})"
+        ),
+    )
+    well_known_parser.add_argument(
+        "--max-bytes",
+        type=int,
+        default=recon_well_known.DEFAULT_MAX_BYTES,
+        metavar="BYTES",
+        help=(
+            f"maximum response size per file "
+            f"(default {recon_well_known.DEFAULT_MAX_BYTES}, max {recon_well_known.MAX_MAX_BYTES})"
+        ),
+    )
+    well_known_parser.add_argument(
+        "--follow-cross-host",
+        action="store_true",
+        default=False,
+        help="follow redirects onto another hostname (off by default)",
+    )
+    _add_output_flag(well_known_parser)
+
     ctf_parser = subparsers.add_parser(
         "ctf",
         help="CTF utilities",
@@ -614,18 +799,32 @@ def build_parser() -> argparse.ArgumentParser:
 
     xor_parser = ctf_subparsers.add_parser(
         "xor",
-        help="apply repeating-key XOR with a supplied key",
+        help="apply repeating-key XOR or single-byte brute-force",
         description=(
-            "Apply a repeating XOR key to supplied data and show the "
-            "reversible hexadecimal result. XOR is not encryption: applying "
-            "the same key again restores the original data."
+            "Apply a repeating XOR key to supplied data, or brute-force all "
+            "256 single-byte keys with --bruteforce. XOR is not encryption: "
+            "applying the same key again restores the original data."
         ),
     )
-    xor_parser.add_argument(
+    xor_mode = xor_parser.add_mutually_exclusive_group()
+    xor_mode.add_argument(
         "--key",
-        required=True,
+        default=None,
         metavar="KEY",
-        help="repeating XOR key (required; never empty)",
+        help="repeating XOR key (required unless --bruteforce is set)",
+    )
+    xor_mode.add_argument(
+        "--bruteforce",
+        action="store_true",
+        default=False,
+        help="try all 256 single-byte keys and rank readable candidates",
+    )
+    xor_parser.add_argument(
+        "--top",
+        type=int,
+        default=ctf_xor.DEFAULT_TOP,
+        metavar="N",
+        help=f"maximum brute-force candidates to show (default {ctf_xor.DEFAULT_TOP}, max {ctf_xor.MAX_TOP})",
     )
     xor_parser.add_argument(
         "--key-hex",
@@ -652,6 +851,31 @@ def build_parser() -> argparse.ArgumentParser:
         help="data to XOR (with --input or stdin otherwise)",
     )
     _add_output_flag(xor_parser)
+
+    jwt_parser = ctf_subparsers.add_parser(
+        "jwt",
+        help="decode and inspect a JWT offline",
+        description=(
+            "Decode a JWT's Base64URL header and payload offline, format "
+            "timestamp claims in UTC, and flag structural weaknesses. Never "
+            "verifies signatures or fetches remote header URLs."
+        ),
+    )
+    jwt_parser.add_argument(
+        "--input",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="read JWT from FILE instead of stdin",
+    )
+    jwt_parser.add_argument(
+        "token",
+        nargs="?",
+        default=None,
+        metavar="TOKEN",
+        help="JWT string to inspect (with --input or stdin otherwise)",
+    )
+    _add_output_flag(jwt_parser)
 
     identify_parser = ctf_subparsers.add_parser(
         "identify",
@@ -749,6 +973,49 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_output_flag(fs_tree_parser)
 
+    fs_timeline_parser = fs_subparsers.add_parser(
+        "timeline",
+        help="list recently modified or changed files within limits",
+        description=(
+            "Walk a directory without following symlinks and list entries "
+            "whose mtime or ctime falls within --since, sorted newest-first."
+        ),
+    )
+    fs_timeline_parser.add_argument(
+        "path",
+        type=Path,
+        metavar="PATH",
+        help="directory to inspect",
+    )
+    fs_timeline_parser.add_argument(
+        "--since",
+        default=fs_timeline.DEFAULT_SINCE,
+        metavar="DURATION",
+        help=f"time window such as 30m, 24h, or 7d (default {fs_timeline.DEFAULT_SINCE})",
+    )
+    fs_timeline_parser.add_argument(
+        "--sort",
+        dest="sort_by",
+        choices=fs_timeline.SUPPORTED_SORTS,
+        default=fs_timeline.DEFAULT_SORT,
+        help=f"timestamp field to filter and sort by (default {fs_timeline.DEFAULT_SORT})",
+    )
+    fs_timeline_parser.add_argument(
+        "--max-depth",
+        type=int,
+        default=fs_timeline.DEFAULT_MAX_DEPTH,
+        metavar="N",
+        help=f"maximum directory depth (default {fs_timeline.DEFAULT_MAX_DEPTH}, max {fs_timeline.MAX_DEPTH_HARD_CAP})",
+    )
+    fs_timeline_parser.add_argument(
+        "--max-entries",
+        type=int,
+        default=fs_timeline.DEFAULT_MAX_ENTRIES,
+        metavar="N",
+        help=f"maximum entries to visit (default {fs_timeline.DEFAULT_MAX_ENTRIES}, max {fs_timeline.MAX_ENTRIES_HARD_CAP})",
+    )
+    _add_output_flag(fs_timeline_parser)
+
     forensics_parser = subparsers.add_parser(
         "forensics",
         help="forensics and reverse engineering",
@@ -837,6 +1104,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="file to analyze",
     )
     _add_output_flag(entropy_parser)
+
+    meta_parser = forensics_subparsers.add_parser(
+        "meta",
+        help="inspect PNG, JPEG, and PDF metadata",
+        description=(
+            "Read-only inspection of PNG text chunks, JPEG comments/EXIF "
+            "tags, and PDF Info dictionary fields using bounded reads."
+        ),
+    )
+    meta_parser.add_argument(
+        "path",
+        type=Path,
+        metavar="FILE",
+        help="file to inspect",
+    )
+    _add_output_flag(meta_parser)
 
     secrets_parser = subparsers.add_parser(
         "secrets",
@@ -953,7 +1236,36 @@ def build_parser() -> argparse.ArgumentParser:
             "suppressed findings stay visible as suppressed"
         ),
     )
-    _add_output_flag(scan_parser)
+    _add_output_flag(scan_parser, allow_sarif=True)
+
+    install_hook_parser = secrets_subparsers.add_parser(
+        "install-hook",
+        help="install a Git pre-commit hook for staged secret scanning",
+        description=(
+            "Install or uninstall a local Git pre-commit hook that runs "
+            "`arsenal secrets scan --staged`."
+        ),
+    )
+    hook_mode_group = install_hook_parser.add_mutually_exclusive_group()
+    hook_mode_group.add_argument(
+        "--force",
+        action="store_true",
+        default=False,
+        help="overwrite an existing non-Arsenal pre-commit hook",
+    )
+    hook_mode_group.add_argument(
+        "--uninstall",
+        action="store_true",
+        default=False,
+        help="remove the Arsenal pre-commit hook if present",
+    )
+    install_hook_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=False,
+        help="report the planned hook path and action without modifying files",
+    )
+    _add_output_flag(install_hook_parser)
 
     archive_parser = subparsers.add_parser(
         "archive",
@@ -1247,6 +1559,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="include the local attack-surface inventory",
     )
     assess_parser.add_argument(
+        "--perms",
+        dest="include_perms",
+        action="store_true",
+        help="include local privilege-escalation hygiene checks (linux perms)",
+    )
+    assess_parser.add_argument(
         "--from",
         dest="from_paths",
         action="append",
@@ -1291,7 +1609,7 @@ def build_parser() -> argparse.ArgumentParser:
             f"(default {assess_report.DEFAULT_TIMEOUT:g})"
         ),
     )
-    _add_output_flag(assess_parser)
+    _add_output_flag(assess_parser, allow_sarif=True)
 
     return parser
 
@@ -1306,8 +1624,27 @@ def _resolve_verbosity(verbose: int, config: Config | None) -> int:
     return 0
 
 
-def _resolve_output_format(raw: str | None, config: Config | None) -> str:
+def _supports_sarif(args: argparse.Namespace) -> bool:
+    if args.command == "assess":
+        return True
+    if args.command == "secrets":
+        return getattr(args, "secrets_command", None) == "scan"
+    return False
+
+
+def _resolve_output_format(
+    raw: str | None,
+    config: Config | None,
+    *,
+    allow_sarif: bool = False,
+) -> str:
     candidate = raw if raw else (config.output_format if config else TERMINAL)
+    if isinstance(candidate, str) and candidate.strip().lower() == SARIF:
+        if allow_sarif:
+            return SARIF
+        raise UsageError(
+            "output format 'sarif' is only supported for 'secrets scan' and 'assess'"
+        )
     try:
         return normalize_format(candidate)
     except ValueError as exc:
@@ -1549,6 +1886,50 @@ def _run_listening(args: argparse.Namespace, output_format: str) -> int:
     return EXIT_OK if payload["ok"] else EXIT_ERROR
 
 
+def _render_linux_perms_text(payload: dict[str, object]) -> str:
+    lines = [heading("Linux permission hygiene")]
+    findings = payload["findings"]
+    if findings:
+        rows = [
+            (
+                str(item["severity"]).upper(),
+                str(item["id"]),
+                str(item["mode"]),
+                str(item["target"]),
+            )
+            for item in findings
+        ]
+        lines.append(format_table(("Severity", "Check", "Mode", "Target"), rows))
+    else:
+        lines.append("No permission hygiene issues found within checked locations.")
+    checked = payload["checked"]
+    lines.append(
+        f"checked: {checked['path_dirs']} PATH dirs, "
+        f"{checked['roots_entries']} root entries, "
+        f"{checked['cron_entries']} cron entries, "
+        f"{checked['systemd_entries']} systemd entries; "
+        f"findings: {payload['finding_count']}"
+    )
+    if payload["errors"]:
+        lines.append(dim(f"unreadable entries skipped: {payload['error_count']}"))
+    if payload["truncated"]:
+        lines.append(dim("scan truncated at configured depth or entry limits"))
+    lines.append(dim(str(payload["note"])))
+    return "\n".join(lines)
+
+
+def _run_linux_perms(args: argparse.Namespace, output_format: str) -> int:
+    payload = linux_perms.collect(
+        path_dirs=args.path_dirs,
+        roots=args.roots,
+        max_depth=args.max_depth,
+        max_entries=args.max_entries,
+    )
+    for err in payload["errors"]:
+        get_logger().warning("cannot inspect %s: %s", err["path"], err["message"])
+    return _emit(payload, _render_linux_perms_text(payload), output_format)
+
+
 def _run_linux(args: argparse.Namespace, config: Config) -> int:
     output_format = _resolve_output_format(args.output_format, config)
     if args.linux_command == "sysinfo":
@@ -1557,6 +1938,8 @@ def _run_linux(args: argparse.Namespace, config: Config) -> int:
         return _run_disk(args, output_format)
     if args.linux_command == "listening":
         return _run_listening(args, output_format)
+    if args.linux_command == "perms":
+        return _run_linux_perms(args, output_format)
     print(f"error: unknown linux command: {args.linux_command}", file=sys.stderr)
     return EXIT_USAGE
 
@@ -1918,6 +2301,37 @@ def _run_recon_indicators(args: argparse.Namespace, output_format: str) -> int:
     return _emit(payload, _render_indicators_text(payload), output_format)
 
 
+def _run_recon_subdomains(args: argparse.Namespace, output_format: str) -> int:
+    scope = recon_scope.read_scope(args.scope) if args.scope is not None else None
+    payload = recon_subdomains.collect(
+        args.domain,
+        passive=bool(args.passive),
+        wordlist=args.wordlist,
+        scope=scope,
+        timeout=args.timeout,
+        workers=args.workers,
+        limit=args.limit,
+    )
+    if output_format == JSON:
+        return _emit(payload, "", output_format)
+    return _emit(payload, "\n".join(payload["subdomains"]), output_format)
+
+
+def _run_recon_well_known(args: argparse.Namespace, output_format: str) -> int:
+    payload = recon_well_known.collect(
+        args.target,
+        scheme=args.scheme,
+        timeout=args.timeout,
+        max_bytes=args.max_bytes,
+        follow_cross_host=bool(args.follow_cross_host),
+    )
+    if output_format == JSON:
+        return _emit(payload, "", output_format)
+    for warning in payload["warnings"]:
+        get_logger().warning("%s", warning)
+    return _emit(payload, "\n".join(payload["urls"]), output_format)
+
+
 def _run_recon(args: argparse.Namespace, config: Config) -> int:
     output_format = _resolve_output_format(args.output_format, config)
     if args.recon_command == "normalize":
@@ -1940,6 +2354,10 @@ def _run_recon(args: argparse.Namespace, config: Config) -> int:
         return _run_recon_cookies(args, output_format)
     if args.recon_command == "indicators":
         return _run_recon_indicators(args, output_format)
+    if args.recon_command == "subdomains":
+        return _run_recon_subdomains(args, output_format)
+    if args.recon_command == "well-known":
+        return _run_recon_well_known(args, output_format)
     print(f"error: unknown recon command: {args.recon_command}", file=sys.stderr)
     return EXIT_USAGE
 
@@ -1983,11 +2401,58 @@ def _render_ctf_xor_text(payload: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+def _render_ctf_xor_bruteforce_text(payload: dict[str, object]) -> str:
+    lines = []
+    for result in payload["results"]:
+        if result.get("error") is not None:
+            lines.append(f"error: {result['error']}")
+            continue
+        lines.append(
+            heading(
+                f"Single-byte XOR candidates ({result['input_bytes']} bytes, top {payload['top']})"
+            )
+        )
+        rows = [
+            (
+                f"0x{cand['key_hex']}",
+                cand["key_char"] if cand["key_char"] is not None else "-",
+                f"{cand['score']:.2f}",
+                f"{cand['printable_ratio']:.2f}",
+                str(cand["preview"]),
+            )
+            for cand in result["candidates"]
+        ]
+        lines.append(format_table(("Key", "Char", "Score", "Print", "Preview"), rows))
+        lines.append("")
+    if not lines:
+        lines.append("No data to XOR.")
+    lines.append(dim(str(payload["note"])))
+    return "\n".join(lines).rstrip()
+
+
 def _run_ctf_xor(args: argparse.Namespace, output_format: str) -> int:
-    key = ctf_xor.normalize_key(args.key, bool(args.key_hex))
+    if args.bruteforce and args.key_hex:
+        raise UsageError("cannot combine --bruteforce with --key-hex")
+    if not args.bruteforce and args.key is None:
+        raise UsageError("provide --key KEY or --bruteforce")
     data, source = _read_input(args, positional=True, attribute="data")
     if not data:
         raise InputError("input is empty; provide data to XOR")
+    if args.bruteforce:
+        payload = ctf_xor.collect_bruteforce(
+            data,
+            hex_input=bool(args.hex_input),
+            top=args.top,
+            source=source,
+        )
+        if output_format == JSON:
+            return _emit(payload, "", output_format)
+        for result in payload["results"]:
+            if result.get("error") is not None:
+                get_logger().warning("%s: %s", result["input"], result["error"])
+        _emit(payload, _render_ctf_xor_bruteforce_text(payload), output_format)
+        return EXIT_OK if payload["error_count"] == 0 else EXIT_ERROR
+    key = ctf_xor.normalize_key(args.key, bool(args.key_hex))
     payload = ctf_xor.collect(data, key, hex_input=bool(args.hex_input), source=source)
     if output_format == JSON:
         return _emit(payload, "", output_format)
@@ -1996,6 +2461,63 @@ def _run_ctf_xor(args: argparse.Namespace, output_format: str) -> int:
             get_logger().warning("%s: %s", result["input"], result["error"])
     _emit(payload, _render_ctf_xor_text(payload), output_format)
     return EXIT_OK if payload["error_count"] == 0 else EXIT_ERROR
+
+
+def _render_ctf_jwt_text(payload: dict[str, object]) -> str:
+    lines = [
+        heading("JWT inspection (offline)"),
+        format_kv(
+            [
+                ("status", str(payload["status"])),
+                ("signature", "present" if payload["signature_present"] else "empty"),
+                ("verified", "no (offline)"),
+            ]
+        ),
+        "",
+        heading("Header"),
+        json.dumps(payload["header"], indent=2, sort_keys=True),
+        "",
+        heading("Payload"),
+        json.dumps(payload["payload"], indent=2, sort_keys=True),
+    ]
+    timestamps = payload["timestamps"]
+    if timestamps:
+        lines.append("")
+        lines.append(heading("Timestamps (UTC)"))
+        ts_rows = [
+            (
+                claim,
+                str(info["raw"]),
+                str(info["utc"] or "invalid"),
+            )
+            for claim, info in timestamps.items()
+        ]
+        lines.append(format_table(("Claim", "Raw", "UTC"), ts_rows))
+    warnings = payload["warnings"]
+    if warnings:
+        lines.append("")
+        lines.append(heading(f"Warnings ({len(warnings)})"))
+        for warn in warnings:
+            lines.append(f"  [{warn['severity']}] {warn['code']}: {warn['message']}")
+    lines.append("")
+    lines.append(dim(str(payload["note"])))
+    return "\n".join(lines)
+
+
+def _run_ctf_jwt(args: argparse.Namespace, output_format: str) -> int:
+    if args.token is not None and args.input is not None:
+        raise UsageError("provide TOKEN as an argument or via --input, not both")
+    if args.input is not None:
+        raw_token = read_file_text(args.input)
+        source = "file"
+    elif args.token is not None:
+        raw_token = args.token
+        source = "args"
+    else:
+        raw_token = sys.stdin.read()
+        source = "stdin"
+    payload = ctf_jwt.inspect_token(raw_token, source=source)
+    return _emit(payload, _render_ctf_jwt_text(payload), output_format)
 
 
 def _render_ctf_identify_text(payload: dict[str, object]) -> str:
@@ -2085,6 +2607,8 @@ def _run_ctf(args: argparse.Namespace, config: Config) -> int:
         return _run_ctf_hash(args, output_format)
     if args.ctf_command == "xor":
         return _run_ctf_xor(args, output_format)
+    if args.ctf_command == "jwt":
+        return _run_ctf_jwt(args, output_format)
     if args.ctf_command == "identify":
         return _run_ctf_identify(args, output_format)
     print(f"error: unknown ctf command: {args.ctf_command}", file=sys.stderr)
@@ -2183,6 +2707,54 @@ def _run_fs_tree(args: argparse.Namespace, output_format: str) -> int:
     return _emit(payload, _render_fs_tree_text(payload), output_format)
 
 
+def _render_fs_timeline_text(payload: dict[str, object]) -> str:
+    lines = [
+        heading(
+            f"Timeline: {payload['root']} (since {payload['since']}, sort {payload['sort']})"
+        )
+    ]
+    entries = payload["entries"]
+    if entries:
+        ts_key = "mtime" if payload["sort"] == "mtime" else "ctime"
+        rows = [
+            (
+                str(entry[ts_key]),
+                str(entry["type"]),
+                str(entry["mode"]),
+                str(entry["size_human"]),
+                str(entry["path"]),
+            )
+            for entry in entries
+        ]
+        lines.append(format_table(("Timestamp", "Type", "Mode", "Size", "Path"), rows))
+    else:
+        lines.append("No matching entries in the requested time window.")
+    lines.append(
+        f"matched: {payload['count']}, scanned: {payload['scanned_entries']}"
+    )
+    if payload["truncated"]:
+        lines.append(
+            dim(f"stopped early at {payload['limits']['max_entries']} entries")
+        )
+    if payload["errors"]:
+        lines.append(dim(f"errors: {payload['error_count']}"))
+    lines.append(dim(str(payload["note"])))
+    return "\n".join(lines)
+
+
+def _run_fs_timeline(args: argparse.Namespace, output_format: str) -> int:
+    payload = fs_timeline.collect(
+        args.path,
+        since=args.since,
+        sort_by=args.sort_by,
+        max_depth=args.max_depth,
+        max_entries=args.max_entries,
+    )
+    for err in payload["errors"]:
+        get_logger().warning("%s", err)
+    return _emit(payload, _render_fs_timeline_text(payload), output_format)
+
+
 def _run_fs(args: argparse.Namespace, config: Config) -> int:
     output_format = _resolve_output_format(args.output_format, config)
     if args.fs_command == "info":
@@ -2191,6 +2763,8 @@ def _run_fs(args: argparse.Namespace, config: Config) -> int:
         return _run_fs_type(args, output_format)
     if args.fs_command == "tree":
         return _run_fs_tree(args, output_format)
+    if args.fs_command == "timeline":
+        return _run_fs_timeline(args, output_format)
     print(f"error: unknown fs command: {args.fs_command}", file=sys.stderr)
     return EXIT_USAGE
 
@@ -2251,6 +2825,65 @@ def _run_forensics_entropy(args: argparse.Namespace, output_format: str) -> int:
     return EXIT_OK if payload["ok"] else EXIT_ERROR
 
 
+def _render_forensics_meta_text(payload: dict[str, object]) -> str:
+    lines = [
+        heading(f"Metadata: {payload['path']}"),
+        format_kv(
+            [
+                ("format", str(payload["format"])),
+                ("size", human_size(payload["size"])),
+                ("supported", "yes" if payload["supported"] else "no"),
+                ("truncated", "yes" if payload["truncated"] else "no"),
+            ]
+        ),
+    ]
+    metadata = payload["metadata"]
+    if isinstance(metadata, dict):
+        text_chunks = metadata.get("text_chunks")
+        if text_chunks:
+            lines.append("")
+            lines.append(heading("PNG text chunks"))
+            rows = [
+                (str(c["chunk"]), str(c["keyword"]), str(c["text"]))
+                for c in text_chunks
+            ]
+            lines.append(format_table(("Chunk", "Keyword", "Text"), rows))
+        comments = metadata.get("comments")
+        if comments:
+            lines.append("")
+            lines.append(heading("JPEG comments"))
+            for item in comments:
+                lines.append(f"  {item}")
+        exif = metadata.get("exif")
+        if exif:
+            lines.append("")
+            lines.append(heading("EXIF tags"))
+            lines.append(
+                format_kv([(str(k), str(v)) for k, v in sorted(exif.items())], indent=2)
+            )
+        info = metadata.get("info")
+        if info:
+            lines.append("")
+            lines.append(heading("PDF Info"))
+            lines.append(
+                format_kv([(str(k), str(v)) for k, v in info.items()], indent=2)
+            )
+    warnings = payload["warnings"]
+    if warnings:
+        lines.append("")
+        lines.append(heading("Warnings"))
+        for warn in warnings:
+            lines.append(f"  {warn}")
+    lines.append("")
+    lines.append(dim(str(payload["note"])))
+    return "\n".join(lines)
+
+
+def _run_forensics_meta(args: argparse.Namespace, output_format: str) -> int:
+    payload = forensics_meta.collect(args.path)
+    return _emit(payload, _render_forensics_meta_text(payload), output_format)
+
+
 def _run_forensics(args: argparse.Namespace, config: Config) -> int:
     output_format = _resolve_output_format(args.output_format, config)
     if args.forensics_command == "hexdump":
@@ -2259,6 +2892,8 @@ def _run_forensics(args: argparse.Namespace, config: Config) -> int:
         return _run_forensics_strings(args, output_format)
     if args.forensics_command == "entropy":
         return _run_forensics_entropy(args, output_format)
+    if args.forensics_command == "meta":
+        return _run_forensics_meta(args, output_format)
     print(f"error: unknown forensics command: {args.forensics_command}", file=sys.stderr)
     return EXIT_USAGE
 
@@ -2370,14 +3005,50 @@ def _run_secrets_scan(args: argparse.Namespace, output_format: str) -> int:
             payload["baseline_written"],
             payload["baseline_entry_count"],
         )
-    _emit(payload, _render_secrets_scan_text(payload), output_format)
+    if output_format == SARIF:
+        emit_text(sarif.render(sarif.from_secrets_scan(payload, get_version())))
+    else:
+        _emit(payload, _render_secrets_scan_text(payload), output_format)
     return EXIT_FINDINGS if payload["failed"] else EXIT_OK
 
 
+def _render_secrets_install_hook_text(payload: dict[str, object]) -> str:
+    lines = [
+        heading("Git pre-commit hook"),
+        format_kv(
+            [
+                ("action", str(payload["action"])),
+                ("status", str(payload["status"])),
+                ("path", str(payload["path"])),
+                ("dry_run", str(bool(payload["dry_run"])).lower()),
+                ("changed", str(bool(payload["changed"])).lower()),
+            ]
+        ),
+        dim(str(payload["note"])),
+    ]
+    return "\n".join(lines)
+
+
+def _run_secrets_install_hook(args: argparse.Namespace, output_format: str) -> int:
+    payload = secrets_hook.manage_hook(
+        force=args.force,
+        dry_run=args.dry_run,
+        uninstall=args.uninstall,
+    )
+    _emit(payload, _render_secrets_install_hook_text(payload), output_format)
+    return EXIT_OK
+
+
 def _run_secrets(args: argparse.Namespace, config: Config) -> int:
-    output_format = _resolve_output_format(args.output_format, config)
+    output_format = _resolve_output_format(
+        args.output_format,
+        config,
+        allow_sarif=(args.secrets_command == "scan"),
+    )
     if args.secrets_command == "scan":
         return _run_secrets_scan(args, output_format)
+    if args.secrets_command == "install-hook":
+        return _run_secrets_install_hook(args, output_format)
     print(f"error: unknown secrets command: {args.secrets_command}", file=sys.stderr)
     return EXIT_USAGE
 
@@ -2886,8 +3557,10 @@ def _render_assess_text(payload: dict) -> str:
 
 
 def _run_assess(args: argparse.Namespace, config: Config) -> int:
-    output_format = _resolve_output_format(args.output_format, config)
-    if not args.surface and not any(
+    output_format = _resolve_output_format(
+        args.output_format, config, allow_sarif=True
+    )
+    if not args.surface and not args.include_perms and not any(
         (
             args.secrets_paths,
             args.archive_paths,
@@ -2900,7 +3573,7 @@ def _run_assess(args: argparse.Namespace, config: Config) -> int:
     ):
         raise UsageError(
             "no checks selected; pass at least one of --secrets, --archive, "
-            "--fs, --file-type, --http, --tls, --surface, or --from"
+            "--fs, --file-type, --http, --tls, --surface, --perms, or --from"
         )
     timeout = args.timeout
     if timeout <= 0 or timeout > http_security.MAX_TIMEOUT:
@@ -2916,13 +3589,17 @@ def _run_assess(args: argparse.Namespace, config: Config) -> int:
         http_urls=list(args.http_urls),
         tls_targets=list(args.tls_targets),
         surface=bool(args.surface),
+        include_perms=bool(args.include_perms),
         from_paths=[str(path) for path in args.from_paths],
         timeout=args.timeout,
     )
     payload = assess_report.build(
         checks, fail_on=args.fail_on, min_severity=args.min_severity
     )
-    _emit(payload, _render_assess_text(payload), output_format)
+    if output_format == SARIF:
+        emit_text(sarif.render(sarif.from_assess(payload, get_version())))
+    else:
+        _emit(payload, _render_assess_text(payload), output_format)
     return EXIT_FINDINGS if payload["failed"] else EXIT_OK
 
 
@@ -2948,7 +3625,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     output_format = TERMINAL
     if args.command != "doctor":
         try:
-            output_format = _resolve_output_format(args.output_format, config)
+            output_format = _resolve_output_format(
+                args.output_format, config, allow_sarif=_supports_sarif(args)
+            )
         except UsageError as exc:
             print(f"error: {exc.message}", file=sys.stderr)
             return exc.exit_code
@@ -2961,6 +3640,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print("error: configuration could not be loaded", file=sys.stderr)
                 return EXIT_CONFIG
             return _run_list(args, config)
+        if args.command == "completions":
+            sys.stdout.write(completions.generate(parser, args.shell))
+            return EXIT_OK
         if args.command == "linux":
             if config is None:
                 print("error: configuration could not be loaded", file=sys.stderr)

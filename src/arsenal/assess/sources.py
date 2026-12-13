@@ -19,6 +19,7 @@ FS_TYPE_SOURCE = "fs"
 HTTP_SOURCE = "http-security"
 TLS_SOURCE = "tls"
 SURFACE_SOURCE = "surface"
+LINUX_PERMS_SOURCE = "linux-perms"
 ASSESS_SOURCE = "assessment"
 
 ARCHIVE_ISSUE_SEVERITY = {
@@ -420,6 +421,35 @@ def from_surface(payload: dict[str, object], origin: str) -> list[dict[str, obje
     return findings
 
 
+def from_linux_perms(
+    payload: dict[str, object], origin: str
+) -> list[dict[str, object]]:
+    """Normalize a `linux perms` payload."""
+    findings: list[dict[str, object]] = []
+    for item in payload.get("findings", []) or []:
+        detail = str(item.get("detail") or item.get("title") or "")
+        evidence = [detail] if detail else []
+        if item.get("mode"):
+            evidence.append(f"mode: {item['mode']}")
+        findings.append(
+            schema.make_finding(
+                source=LINUX_PERMS_SOURCE,
+                category=str(item.get("id") or "linux-perms"),
+                severity=item.get("severity"),
+                title=str(item.get("title") or "Linux permission finding"),
+                description=detail,
+                evidence=evidence,
+                remediation=item.get("remediation"),
+                target=str(item.get("target")) if item.get("target") else None,
+                location=None,
+                confidence=str(item.get("confidence") or "definite"),
+                origins=[origin],
+                source_detail={"mode": item.get("mode")},
+            )
+        )
+    return findings
+
+
 def clone_finding(finding: dict[str, object], origin: str) -> dict[str, object]:
     """Re-emit an already-normalized finding with an additional origin."""
     clone = dict(finding)
@@ -453,6 +483,8 @@ def detect_command(payload: dict[str, object]) -> str | None:
         return "http security"
     if "listeners" in payload:
         return "surface scan"
+    if "checked" in payload and "severity_counts" in payload:
+        return "linux perms"
     if "entries" in payload:
         entries = payload.get("entries") or []
         if any(isinstance(entry, dict) and entry.get("detected") for entry in entries):
@@ -471,6 +503,7 @@ HANDLERS = {
     "http security": from_http,
     "tls inspect": from_tls,
     "surface scan": from_surface,
+    "linux perms": from_linux_perms,
     "assessment": from_assess,
 }
 

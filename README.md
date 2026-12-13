@@ -42,13 +42,13 @@ status, and see [`docs/cli.md`](docs/cli.md) for full usage.
 | Group | Commands |
 | ----- | -------- |
 | Core | `doctor`, `list`, `assess` |
-| `recon` | `dns`, `headers`, `http`, `indicators`, `js`, `normalize`, `scope`, `urlparts`, `urls` (`subdomains` planned) |
-| `ctf` | `decode`, `encode`, `hash`, `identify`, `xor` |
-| `fs` | `info`, `tree`, `type` |
-| `forensics` | `entropy`, `hexdump`, `strings` |
-| `linux` | `disk`, `listening`, `sysinfo` |
+| `recon` | `dns`, `headers`, `http`, `indicators`, `js`, `normalize`, `scope`, `subdomains`, `urlparts`, `urls`, `well-known` |
+| `ctf` | `decode`, `encode`, `hash`, `identify`, `jwt`, `xor` |
+| `fs` | `info`, `timeline`, `tree`, `type` |
+| `forensics` | `entropy`, `hexdump`, `meta`, `strings` |
+| `linux` | `disk`, `listening`, `perms`, `sysinfo` |
 | `archive` | `inspect` |
-| `secrets` | `scan` |
+| `secrets` | `scan`, `install-hook` |
 | `http` | `security` |
 | `tls` | `inspect` |
 | `surface` | `scan` |
@@ -59,8 +59,9 @@ Highlights:
   shared severity scale, deduplicates by a deterministic fingerprint, and exits
   `5` when a finding reaches `--fail-on`.
 - `secrets scan` supports baseline comparison, allowlists, severity filters,
-  Git diff scanning (`--staged`, `--diff`), and a findings exit code; snippets
-  are redacted.
+  Git diff scanning (`--staged`, `--diff`), SARIF 2.1.0 output (`--format sarif`),
+  and a findings exit code; `secrets install-hook` installs a local Git
+  pre-commit hook; snippets are redacted.
 - `archive inspect` is metadata-only, supports nested ZIP/TAR containers, and
   flags traversal, absolute paths, links, duplicates, and compression bombs.
 - `http security` follows same-host redirects by default, stops and reports
@@ -105,6 +106,13 @@ PYTHONPATH=src python -m arsenal --version
 arsenal doctor
 arsenal list
 
+# Generate shell completions (bash, zsh, or fish).
+eval "$(arsenal completions bash)"
+# Persistent user installs:
+#   arsenal completions bash > ~/.local/share/bash-completion/completions/arsenal
+#   arsenal completions zsh  > ~/.zsh/completions/_arsenal
+#   arsenal completions fish > ~/.config/fish/completions/arsenal.fish
+
 # Reconcile a hostname list and check it against an authorized scope.
 arsenal recon normalize < hosts.txt
 arsenal recon scope --scope scope.txt < hosts.txt
@@ -144,7 +152,8 @@ arsenal assess --secrets ./src --fs ./dist --fail-on high
 ## Output formats
 
 Every command supports `terminal` (default), `plain`, and `json` via the
-global option `--output`/`-o`/`-f`/`--format`:
+global option `--output`/`-o`/`-f`/`--format`; `secrets scan` and `assess` also
+support `sarif` (SARIF 2.1.0):
 
 ```bash
 arsenal doctor --format json
@@ -224,7 +233,10 @@ are responsible for the scope of your authorization.
 
 ## Known limitations
 
-- `recon subdomains` is planned and not yet implemented.
+- The toolkit reports its own command catalog (`arsenal list`); `recon`
+  subcommands cover scoped DNS/HTTP probing, Certificate Transparency /
+  wordlist subdomain enumeration, well-known endpoint parsing, and offline URL
+  and text helpers.
 - `recon js` and `recon indicators` return pattern-matched candidates, not
   verified endpoints.
 - `archive inspect` is metadata-only; compression-ratio and size indicators are

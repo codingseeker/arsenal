@@ -28,7 +28,7 @@ You can run the CLI as an installed script (`arsenal`) or as a module
 | `-v`, `--verbose` | Increase log verbosity. Repeat for more detail. Overrides the configured `log_level`. |
 | `--config PATH` | Path to a TOML configuration file (see `README.md`). |
 | `--no-color` | Disable colored terminal output. |
-| `--output`, `-o`, `-f`, `--format` | Output format: `terminal`, `plain`, or `json`. Overrides the configured `output_format`. |
+| `--output`, `-o`, `-f`, `--format` | Output format: `terminal`, `plain`, `json`, or `sarif` (`secrets scan` and `assess` only). Overrides the configured `output_format`. |
 
 Every subcommand also accepts `--output`/`-o`/`-f`/`--format`, so the format
 can be set before or after the command name.
@@ -40,6 +40,7 @@ can be set before or after the command name.
 | `terminal` (default) | Structured sections and tables, colored only when stdout is an interactive terminal. |
 | `plain` | The same structure without ANSI escape sequences. |
 | `json` | A single deterministic JSON document with stable field names. |
+| `sarif` | SARIF 2.1.0 JSON (`secrets scan` and `assess` only). Rejected with exit `2` on other commands. |
 
 `text` is accepted as a legacy alias for `terminal`. An unknown format is a
 usage error (exit `2`). Diagnostics always go to stderr; stdout carries the
@@ -84,7 +85,7 @@ version: 1.0.0
   [    ok] python_version: 3.12.4 (requires >= 3.11)
   [    ok] package_version: 1.0.0
   [    ok] configuration: defaults; no file at ~/.config/arsenal/config.toml
-  [    ok] catalog: 10 categories, 1 planned commands
+  [    ok] catalog: 10 categories, 0 planned commands
 All checks passed.
 ```
 
@@ -109,6 +110,30 @@ Bug Bounty Reconnaissance (recon) [implemented]
 
 Exit: `0`.
 
+### `arsenal completions`
+
+Generate static shell completion scripts from the live CLI parser tree:
+
+```bash
+# Bash (current session)
+eval "$(arsenal completions bash)"
+
+# Bash (persistent user install)
+mkdir -p ~/.local/share/bash-completion/completions
+arsenal completions bash > ~/.local/share/bash-completion/completions/arsenal
+
+# Zsh
+mkdir -p ~/.zsh/completions
+arsenal completions zsh > ~/.zsh/completions/_arsenal
+# Ensure fpath=(~/.zsh/completions $fpath) and compinit are enabled in ~/.zshrc
+
+# Fish
+mkdir -p ~/.config/fish/completions
+arsenal completions fish > ~/.config/fish/completions/arsenal.fish
+```
+
+Supported shells: `bash`, `zsh`, `fish` (unsupported values exit `2`). Exit: `0`.
+
 ### `arsenal assess`
 
 Run a unified, read-only assessment. Each selected check is executed (or an
@@ -124,6 +149,7 @@ and normalized to a common severity scale.
 | `--http URL` | Run an HTTP security analysis against an explicit URL (repeatable). |
 | `--tls HOST` | Inspect a TLS certificate for an explicit host (repeatable). |
 | `--surface` | Include the local attack-surface inventory. |
+| `--perms` | Include local privilege-escalation permission hygiene checks (`linux perms`). |
 | `--from PATH` | Import findings from a saved JSON result produced by a supported subcommand or a previous assessment (repeatable). |
 | `--fail-on LEVEL` | Exit `5` when a finding is at or above `critical`, `high`, `medium`, `low`, `info`, or `none` (default `high`; `none` never fails). |
 | `--min-severity LEVEL` | Exclude findings below `critical`, `high`, `medium`, `low`, or `info` from output and counts (default `info`). |
@@ -148,7 +174,8 @@ fail-on   high
 ...
 ```
 
-Exit: `0` when no finding reaches `--fail-on`, `5` when one does.
+Exit: `0` when no finding reaches `--fail-on`, `5` when one does. Supports
+`--format sarif` for SARIF 2.1.0 JSON output.
 
 ---
 
@@ -374,10 +401,50 @@ API endpoint candidates (1):
 
 Exit: `0`; an unreadable or oversized file exits `1`.
 
-### `arsenal recon subdomains` (planned)
+### `arsenal recon subdomains DOMAIN`
 
-Listed as `planned`; not registered as a subcommand. Invoking it is a usage
-error (exit `2`).
+Enumerate subdomains for a target domain using passive Certificate Transparency
+logs (`--passive`) and/or bounded active DNS resolution (`--wordlist FILE`).
+At least one mode must be selected.
+
+| Option | Description |
+| ------ | ----------- |
+| `--passive` | Query `crt.sh` Certificate Transparency JSON logs (strips `*.` prefixes). |
+| `--wordlist FILE` | Resolve candidate labels from `FILE` concurrently using a thread pool. |
+| `--scope FILE` | Optional scope file; out-of-scope candidates are excluded before active lookups. |
+| `--timeout SECONDS` | Per-request or per-lookup timeout (default `10`, max `60`). |
+| `--workers N` | Concurrent DNS workers for `--wordlist` (default `10`, max `32`). |
+| `--limit N` | Maximum wordlist candidates / returned subdomains (default `200`, max `5000`). |
+
+```bash
+arsenal recon subdomains example.com --passive --scope scope.txt
+arsenal recon subdomains example.com --wordlist words.txt --workers 10 --format json
+```
+
+Exit: `0`; missing mode or out-of-range options exit `2`; invalid domain,
+unreadable files, or failed passive queries exit `1`.
+
+### `arsenal recon well-known TARGET`
+
+Fetch and parse `/robots.txt`, `/sitemap.xml`, and `/.well-known/security.txt`
+for a URL or bare hostname with strict timeouts, bounded reads, and no
+cross-host redirects by default. Outputs sorted, normalized URLs in text/plain
+mode for piping into `recon urls` or `recon http`.
+
+| Option | Description |
+| ------ | ----------- |
+| `--scheme {http,https}` | Scheme for bare hostnames (default `https`). |
+| `--timeout SECONDS` | Per-request timeout (default `5`, max `60`). |
+| `--max-bytes BYTES` | Maximum response size per file (default `262144`, max `5242880`). |
+| `--follow-cross-host` | Follow redirects onto another hostname (off by default). |
+
+```bash
+arsenal recon well-known https://example.com
+arsenal recon well-known example.com --format json
+```
+
+Exit: `0` (404s, malformed XML, and stopped redirects are recorded per file);
+out-of-range options exit `2`; invalid targets exit `1`.
 
 ---
 
@@ -463,7 +530,9 @@ error is recorded in the payload). See *Release decisions* below.
 
 | Option | Description |
 | ------ | ----------- |
-| `--key KEY` | **Required.** Repeating XOR key; must not be empty. |
+| `--key KEY` | Repeating XOR key; required unless `--bruteforce` is set. |
+| `--bruteforce` | Try all 256 single-byte keys (`0x00`–`0xFF`) and rank readable candidates. |
+| `--top N` | Maximum brute-force candidates to show (default `5`, max `256`). |
 | `--key-hex` | Interpret `--key` as hexadecimal. |
 | `--hex` | Interpret the input data as hexadecimal. |
 | `--input FILE` | Read data from FILE. |
@@ -476,7 +545,31 @@ $ arsenal ctf xor --key 2a --key-hex hello
 XOR is reversible, not encryption: applying the same key again restores the original data.
 ```
 
-Exit: `0`; empty or oversized key, or empty input, exits `1`.
+```bash
+arsenal ctf xor --bruteforce --hex --top 5 1b37373331363f78151b7f2b783431333d78397828372d363c78373e783a393b3736
+```
+
+Exit: `0`; conflicting `--bruteforce`/`--key` flags exit `2`; empty or
+oversized key, out-of-range `--top`, or empty/malformed input exits `1`.
+
+### `arsenal ctf jwt`
+
+Decode and inspect a JWT offline without verifying cryptographic signatures or
+fetching remote `jku`/`x5u` URLs. Formats numeric `iat`, `nbf`, and `exp`
+claims in UTC and flags common weaknesses (`alg: none`, missing `exp`, empty
+signature, `alg`/signature mismatches, unusual headers).
+
+| Option | Description |
+| ------ | ----------- |
+| `--input FILE` | Read the JWT from FILE instead of stdin. |
+| `TOKEN` | JWT string to inspect (stdin when omitted). |
+
+```bash
+arsenal ctf jwt --input token.jwt
+```
+
+Exit: `0`; providing both `TOKEN` and `--input` exits `2`; empty or malformed
+JWTs exit `1`.
 
 ---
 
@@ -531,6 +624,25 @@ under `errors` and do not abort the walk.
 
 Exit: **`0` even when the root path is missing or unreadable** (the error is
 recorded in the payload). See *Release decisions* below.
+
+### `arsenal fs timeline PATH`
+
+Walk a directory without following symlinks and list entries whose `mtime` or
+`ctime` falls within `--since`, sorted newest-first.
+
+| Option | Description |
+| ------ | ----------- |
+| `--since DURATION` | Time window such as `30m`, `24h`, or `7d` (default `24h`). |
+| `--sort {mtime,ctime}` | Timestamp field to filter and sort by (default `mtime`). |
+| `--max-depth N` | Maximum directory depth (default `10`, max `50`). |
+| `--max-entries N` | Maximum entries to visit (default `10000`, max `100000`). |
+
+```bash
+arsenal fs timeline ./workspace --since 24h --sort mtime
+```
+
+Exit: `0`; invalid `--since`/`--sort` exits `2`; missing, symlink, or
+non-directory targets exit `1`.
 
 ---
 
@@ -587,6 +699,20 @@ Heuristic indicator only; high entropy does not prove encryption or malware, and
 
 Exit: `0`; an unreadable file exits `1`.
 
+### `arsenal forensics meta FILE`
+
+Read-only, bounded metadata inspection for PNG (`tEXt`, `zTXt`, `iTXt`), JPEG
+(`COM`, basic `APP1`/EXIF ASCII tags), and PDF (`/Title`, `/Author`, `/Creator`,
+`/Producer`, `/CreationDate`, `/ModDate` Info dictionary fields) using only
+the Python standard library.
+
+```bash
+arsenal forensics meta image.png
+```
+
+Exit: `0` (unsupported or partially corrupt files are reported cleanly in the
+payload); missing, unreadable, or directory paths exit `1`.
+
 ---
 
 ## Everyday Linux utilities (`linux`)
@@ -633,6 +759,27 @@ with a reason and a non-zero exit code — never as "no sockets listening".
 
 Exit: `0` when collection succeeds (even if the list is empty), `1` when
 collection fails.
+
+### `arsenal linux perms`
+
+Run bounded, read-only local privilege-escalation hygiene checks via `os.lstat`
+without following symlinks: world-writable `$PATH` directories, SUID/SGID
+binaries under bounded roots, and world-writable `/etc/cron*` or
+`/etc/systemd/system` entries when present.
+
+| Option | Description |
+| ------ | ----------- |
+| `--path DIR` | Directory to check instead of `$PATH` (repeatable). |
+| `--roots PATH ...` | Root directories to scan for SUID/SGID binaries (defaults to `/usr/local/bin`, `/usr/local/sbin`, `/opt`). |
+| `--max-depth N` | Maximum directory depth (default `4`, max `20`). |
+| `--max-entries N` | Maximum entries per check group (default `5000`, max `50000`). |
+
+```bash
+arsenal linux perms --format json
+```
+
+Exit: `0` (per-path permission errors are recorded in `errors`); invalid
+limits exit `2`. Can also be enabled in `arsenal assess` via `--perms`.
 
 ---
 
@@ -713,11 +860,34 @@ Scan completed. Absence of findings does not prove that a file is free of secret
 ```bash
 arsenal secrets scan --staged
 arsenal secrets scan --diff main..HEAD --fail-on high
+arsenal secrets scan ./src --format sarif
 ```
 
 Exit: `0`, or `5` when a reported finding is at or above `--fail-on`.
 Conflicting or missing target/Git flags exit `2`. Malformed baseline/allowlist
 documents, unreadable targets, and Git diff failures exit `1`.
+
+### `arsenal secrets install-hook`
+
+Install, update, or uninstall a local Git `pre-commit` hook that runs
+`arsenal secrets scan --staged`. Resolves the repository hooks directory via
+`git rev-parse --git-path hooks`.
+
+| Option | Description |
+| ------ | ----------- |
+| `--force` | Overwrite an existing non-Arsenal `pre-commit` hook. |
+| `--dry-run` | Report the planned hook path and action without modifying files. |
+| `--uninstall` | Remove the Arsenal `pre-commit` hook if the Arsenal marker is present. |
+
+```bash
+arsenal secrets install-hook --dry-run
+arsenal secrets install-hook
+arsenal secrets install-hook --uninstall
+```
+
+Exit: `0` on success (including idempotent no-ops), `2` for conflicting flags
+(`--force` with `--uninstall`), and `1` when outside a Git repository, `git` is
+unavailable, or refusing to overwrite/remove a non-Arsenal hook.
 
 ---
 

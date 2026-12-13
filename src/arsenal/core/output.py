@@ -26,6 +26,7 @@ from collections.abc import Sequence
 TERMINAL = "terminal"
 PLAIN = "plain"
 JSON = "json"
+SARIF = "sarif"
 SUPPORTED_FORMATS = (TERMINAL, PLAIN, JSON)
 LEGACY_FORMAT_ALIASES = {"text": TERMINAL}
 

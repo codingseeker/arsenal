@@ -17,6 +17,7 @@ from arsenal.assess import schema, sources
 from arsenal.core.errors import ArsenalError
 from arsenal.fs import filetype as fs_filetype
 from arsenal.fs import info as fs_info
+from arsenal.linux import perms as linux_perms
 from arsenal.secrets import scan as secrets_scan
 from arsenal.surface import inventory as surface_inventory
 from arsenal.surface import risks as surface_risks
@@ -69,6 +70,7 @@ _COMMAND_SOURCE = {
     "http security": sources.HTTP_SOURCE,
     "tls inspect": sources.TLS_SOURCE,
     "surface scan": sources.SURFACE_SOURCE,
+    "linux perms": sources.LINUX_PERMS_SOURCE,
     "assessment": sources.ASSESS_SOURCE,
 }
 
@@ -231,6 +233,24 @@ def _run_surface(timeout: float) -> Check:
     return Check(name, sources.SURFACE_SOURCE, RAN, detail, findings)
 
 
+def _run_linux_perms() -> Check:
+    name = "linux:perms"
+    try:
+        payload = linux_perms.collect()
+    except (ArsenalError, OSError, ValueError) as exc:
+        return Check(name, sources.LINUX_PERMS_SOURCE, FAILED, _message(exc), [])
+    findings = sources.from_linux_perms(payload, name)
+    checked = payload.get("checked") or {}
+    detail = (
+        f"{checked.get('path_dirs', 0)} PATH dirs, "
+        f"{checked.get('roots_entries', 0)} root entries, "
+        f"{len(findings)} findings"
+    )
+    if payload.get("truncated"):
+        detail += "; truncated"
+    return Check(name, sources.LINUX_PERMS_SOURCE, RAN, detail, findings)
+
+
 def _run_import(path: str) -> list[Check]:
     name = f"import:{path}"
     try:
@@ -275,6 +295,7 @@ def run_checks(
     http_urls: Sequence[str] = (),
     tls_targets: Sequence[str] = (),
     surface: bool = False,
+    include_perms: bool = False,
     from_paths: Sequence[str] = (),
     timeout: float = DEFAULT_TIMEOUT,
 ) -> list[Check]:
@@ -294,6 +315,8 @@ def run_checks(
         checks.append(_run_tls(target, timeout))
     if surface:
         checks.append(_run_surface(timeout))
+    if include_perms:
+        checks.append(_run_linux_perms())
     for path in from_paths:
         checks.extend(_run_import(path))
     return checks

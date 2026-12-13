@@ -109,6 +109,7 @@ class NestedHelpTests(unittest.TestCase):
             ["linux", "sysinfo", "--help"],
             ["linux", "disk", "--help"],
             ["linux", "listening", "--help"],
+            ["linux", "perms", "--help"],
             ["recon", "--help"],
             ["recon", "normalize", "--help"],
             ["recon", "scope", "--help"],
@@ -120,22 +121,28 @@ class NestedHelpTests(unittest.TestCase):
             ["recon", "headers", "--help"],
             ["recon", "cookies", "--help"],
             ["recon", "indicators", "--help"],
+            ["recon", "subdomains", "--help"],
+            ["recon", "well-known", "--help"],
             ["ctf", "--help"],
             ["ctf", "encode", "--help"],
             ["ctf", "decode", "--help"],
             ["ctf", "hash", "--help"],
             ["ctf", "xor", "--help"],
+            ["ctf", "jwt", "--help"],
             ["ctf", "identify", "--help"],
             ["fs", "--help"],
             ["fs", "info", "--help"],
             ["fs", "type", "--help"],
             ["fs", "tree", "--help"],
+            ["fs", "timeline", "--help"],
             ["forensics", "--help"],
             ["forensics", "hexdump", "--help"],
             ["forensics", "strings", "--help"],
             ["forensics", "entropy", "--help"],
+            ["forensics", "meta", "--help"],
             ["secrets", "--help"],
             ["secrets", "scan", "--help"],
+            ["secrets", "install-hook", "--help"],
             ["archive", "--help"],
             ["archive", "inspect", "--help"],
             ["http", "--help"],
@@ -144,6 +151,7 @@ class NestedHelpTests(unittest.TestCase):
             ["tls", "inspect", "--help"],
             ["doctor", "--help"],
             ["list", "--help"],
+            ["completions", "--help"],
         ]
         for argv in levels:
             code, stdout, _ = run_cli(argv)
@@ -159,7 +167,7 @@ class ListCommandTests(unittest.TestCase):
         self.assertIn("Toolkit categories", stdout)
         self.assertIn("doctor", stdout)
         self.assertIn("list", stdout)
-        self.assertIn("planned", stdout.lower())
+        self.assertIn("implemented", stdout.lower())
 
     def test_list_reports_ten_categories(self) -> None:
         code, stdout, _ = run_cli(["list", "--format", "json"])
@@ -193,18 +201,12 @@ class ListCommandTests(unittest.TestCase):
             for entry, command in zip(category["commands"], source.commands):
                 self.assertEqual(entry["implemented"], command.implemented)
 
-    def test_list_linux_and_ctf_fully_implemented_recon_partial(self) -> None:
+    def test_list_categories_fully_implemented(self) -> None:
         _, stdout, _ = run_cli(["list", "--format", "json"])
         payload = json.loads(stdout)
         by_key = {category["key"]: category for category in payload["categories"]}
-        for key in ("linux", "ctf", "fs", "forensics"):
+        for key in ("linux", "ctf", "fs", "forensics", "recon", "secrets"):
             self.assertTrue(all(command["implemented"] for command in by_key[key]["commands"]))
-        self.assertTrue(
-            any(command["implemented"] for command in by_key["recon"]["commands"])
-        )
-        self.assertTrue(
-            any(not command["implemented"] for command in by_key["recon"]["commands"])
-        )
 
     def test_list_json_matches_catalog(self) -> None:
         _, stdout, _ = run_cli(["list", "--format", "json"])
