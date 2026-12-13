@@ -10,8 +10,78 @@ from arsenal.core.errors import EXIT_ERROR, EXIT_FINDINGS, EXIT_OK, InputError
 from arsenal.secrets import scan as secrets_scan
 from tests.support import run_cli
 
-ENTROPY_VALUE = ('KfT7q2LmP4rX' + '9vBzN8cW3dJ5' + 'hQ6gS1uAe0Yx' + 'IwZt')
+
+def _join(*parts: str) -> str:
+    """Assemble synthetic test fixtures at runtime from harmless fragments."""
+    return "".join(parts)
+
+
+ENTROPY_VALUE = _join("KfT7q2", "LmP4rX", "9vBzN8", "cW3dJ5", "hQ6gS1", "uAe0Yx", "IwZt")
 SHA256_DIGEST = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+
+AWS_ACCESS_KEY = _join("AKIA", "IOSF", "ODNN", "7EXA", "MPLE")
+AWS_ACCESS_KEY_ALT = _join("AKIA", "IOSF", "ODNN", "7EXA", "MPL2")
+AWS_ACCESS_KEY_SEQ = _join("AKIA", "1234", "5678", "9012", "3456")
+AWS_ACCESS_KEY_ALPHA = _join("AKIA", "ABCD", "EFGH", "IJKL", "MNOP")
+AWS_ACCESS_KEY_QWERTY = _join("AKIA", "QAZW", "SXED", "CRFV", "TGBM")
+AWS_SECRET_PREFIX = _join("wJalr", "XUtnF", "EMI")
+AWS_SECRET_ASSIGNMENT = _join(
+    "aws_secret_",
+    "access_key",
+    ' = "',
+    AWS_SECRET_PREFIX,
+    "/K7MD",
+    "ENG/",
+    "bPxR",
+    "fiCY",
+    "EXAM",
+    "PLEK",
+    "EY",
+    '"',
+)
+PRIVATE_KEY_HEADER = _join("-----BEGIN ", "RSA ", "PRIVATE ", "KEY-----")
+GITHUB_TOKEN = _join("ghp_", "123456", "789012", "345678", "901234", "567890", "123456")
+SLACK_TOKEN = _join("xoxb-", "123456789012-", "123456789012-", "abcdef", "ghijklmnop")
+STRIPE_SECRET_KEY = _join("sk_live_", "AbCdEf", "GhIjKl", "MnOpQr", "StUvWx", "Yz123456")
+API_KEY_ASSIGNMENT = _join(
+    "api_key", ' = "', "My.Production.", "Api.Key.", "2024.Super", '"'
+)
+PASSWORD_VALUE = _join("hunter2", "hunter2")
+PASSWORD_ASSIGNMENT = _join("pass", "word", ' = "', PASSWORD_VALUE, '"')
+PASSWORD_ENV_ASSIGNMENT = _join("MYSQL_", "PASSWORD", "=", PASSWORD_VALUE)
+BASIC_AUTH_URL_LINE = _join(
+    "url", ' = "', "https://", "admin", ":", "hunter2", "@example.com/login", '"'
+)
+TELEGRAM_BOT_LINE = _join(
+    "bot",
+    ' = "',
+    "1234567890",
+    ":",
+    "AAGhZy",
+    "ABcDeFg",
+    "HiJkLmN",
+    "oPqRsTu",
+    "VwXyZ01",
+    "234567",
+    '"',
+)
+JWT_LINE = _join(
+    "token",
+    ' = "',
+    "eyJhbGciOiJI",
+    "UzI1NiIsInR5",
+    "cCI6IkpXVCJ9",
+    ".",
+    "eyJzdWIiOiIx",
+    "MjM0NTY3ODkw",
+    "In0",
+    ".",
+    "dozjgNryP4J3",
+    "jVmNHl0w5N_X",
+    "gL0n3I9PlFUP",
+    "0THsR8U",
+    '"',
+)
 
 
 def _write(tmp: Path, name: str, content: str) -> Path:
@@ -24,7 +94,7 @@ def _write(tmp: Path, name: str, content: str) -> Path:
 class RuleDetectionTests(unittest.TestCase):
     def test_detects_aws_access_key(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            path = _write(Path(td), "app.py", ('AKIAIOSFODNN' + '7EXAMPLE\n'))
+            path = _write(Path(td), "app.py", f"{AWS_ACCESS_KEY}\n")
             payload = secrets_scan.collect(path)
         finding = payload["findings"][0]
         self.assertEqual(finding["rule"], "aws-access-key")
@@ -33,7 +103,7 @@ class RuleDetectionTests(unittest.TestCase):
         self.assertEqual(finding["line"], 1)
 
     def test_reports_and_redacts_every_same_rule_match_on_a_line(self) -> None:
-        content = ('a = "AKIAIOS' + 'FODNN7EXAMPL' + 'E" b = "AKIA' + 'IOSFODNN7EXA' + 'MPL2"\n')
+        content = _join('a = "', AWS_ACCESS_KEY, '" b = "', AWS_ACCESS_KEY_ALT, '"\n')
         with tempfile.TemporaryDirectory() as td:
             path = _write(Path(td), "two.py", content)
             payload = secrets_scan.collect(path)
@@ -41,25 +111,19 @@ class RuleDetectionTests(unittest.TestCase):
         self.assertEqual(len(findings), 2)
         for finding in findings:
             self.assertIn("<redacted>", finding["snippet"])
-            self.assertNotIn(('AKIAIOSFODNN' + '7EXAMPLE'), finding["snippet"])
-            self.assertNotIn(('AKIAIOSFODNN' + '7EXAMPL2'), finding["snippet"])
+            self.assertNotIn(AWS_ACCESS_KEY, finding["snippet"])
+            self.assertNotIn(AWS_ACCESS_KEY_ALT, finding["snippet"])
 
     def test_detects_private_key_block_as_critical(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            path = _write(Path(td), "key.pem", ('-----BEGIN R' + 'SA PRIVATE K' + 'EY-----\n'))
+            path = _write(Path(td), "key.pem", f"{PRIVATE_KEY_HEADER}\n")
             payload = secrets_scan.collect(path)
         finding = payload["findings"][0]
         self.assertEqual(finding["rule"], "private-key-block")
         self.assertEqual(finding["severity"], "critical")
 
     def test_detects_github_slack_stripe_tokens(self) -> None:
-        content = "\n".join(
-            [
-                ('ghp_12345678' + '901234567890' + '123456789012' + '3456'),
-                ('xoxb-1234567' + '89012-123456' + '789012-abcde' + 'fghijklmnop'),
-                ('sk_live_AbCd' + 'EfGhIjKlMnOp' + 'QrStUvWxYz12' + '3456'),
-            ]
-        )
+        content = "\n".join([GITHUB_TOKEN, SLACK_TOKEN, STRIPE_SECRET_KEY])
         with tempfile.TemporaryDirectory() as td:
             path = _write(Path(td), "tokens.env", content)
             payload = secrets_scan.collect(path)
@@ -70,9 +134,7 @@ class RuleDetectionTests(unittest.TestCase):
 
     def test_detects_secrets_assignment(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            path = _write(
-                Path(td), "config.py", ('api' + '_key = "My.P' + 'roduction.Ap' + 'i.Key.2024.S' + 'uper"\n')
-            )
+            path = _write(Path(td), "config.py", f"{API_KEY_ASSIGNMENT}\n")
             payload = secrets_scan.collect(path)
         finding = payload["findings"][0]
         self.assertEqual(finding["rule"], "secrets-assignment")
@@ -80,38 +142,30 @@ class RuleDetectionTests(unittest.TestCase):
 
     def test_detects_password_assignment(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            path = _write(Path(td), "settings.py", ('pass' + 'word = "hunt' + 'er2hunter2"\n'))
+            path = _write(Path(td), "settings.py", f"{PASSWORD_ASSIGNMENT}\n")
             payload = secrets_scan.collect(path)
         finding = payload["findings"][0]
         self.assertEqual(finding["rule"], "password-assignment")
 
     def test_detects_password_env_assignment_and_redacts(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            path = _write(Path(td), ".env", ("MYSQL_PASSWORD=" + "hunter2" + "hunter2\n"))
+            path = _write(Path(td), ".env", f"{PASSWORD_ENV_ASSIGNMENT}\n")
             payload = secrets_scan.collect(path)
         finding = payload["findings"][0]
         self.assertEqual(finding["rule"], "password-env")
-        self.assertNotIn(('hunter2hunte' + 'r2'), finding["snippet"])
+        self.assertNotIn(PASSWORD_VALUE, finding["snippet"])
         self.assertIn("<redacted>", finding["snippet"])
 
     def test_detects_credential_url(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            path = _write(
-                Path(td), "config.yaml", ('url = "https' + ':' + '//admin:hunt' + 'er2@example.' + 'com/login"\n')
-            )
+            path = _write(Path(td), "config.yaml", f"{BASIC_AUTH_URL_LINE}\n")
             payload = secrets_scan.collect(path)
         finding = payload["findings"][0]
         self.assertEqual(finding["rule"], "basic-auth-url")
-        self.assertNotIn("hunter2", finding["snippet"])
+        self.assertNotIn(_join("hunt", "er2"), finding["snippet"])
 
     def test_detects_telegram_and_jwt(self) -> None:
-        content = "\n".join(
-            [
-                ('bot = "12345' + '67890:AAGhZy' + 'ABcDeFgHiJkL' + 'mNoPqRsTuVwX' + 'yZ01234567"'),
-                ("token = \"" + "eyJhbGciOiJI" + "UzI1NiIsInR5" + "cCI6IkpXVCJ9.")
-                + ("eyJzdWIiOiIx" + "MjM0NTY3ODkw" + "In0." + "dozjgNryP4J3" + "jVmNHl0w5N_X" + "gL0n3I9PlFUP" + "0THsR8U\""),
-            ]
-        )
+        content = "\n".join([TELEGRAM_BOT_LINE, JWT_LINE])
         with tempfile.TemporaryDirectory() as td:
             path = _write(Path(td), "integration.py", content)
             payload = secrets_scan.collect(path)
@@ -121,7 +175,7 @@ class RuleDetectionTests(unittest.TestCase):
 
     def test_findings_include_expected_fields(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            path = _write(Path(td), "app.py", ('AKIAIOSFODNN' + '7EXAMPLE\n'))
+            path = _write(Path(td), "app.py", f"{AWS_ACCESS_KEY}\n")
             payload = secrets_scan.collect(path)
         finding = payload["findings"][0]
         for key in ("path", "line", "rule", "severity", "category", "description", "snippet"):
@@ -151,7 +205,7 @@ class RuleDetectionTests(unittest.TestCase):
                 "the api key must be kept in a vault and tokens expire quickly",
                 'token = "placeholder123"',
                 "# password is documented in the onboarding wiki",
-                'checksum = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"',
+                f'checksum = "{SHA256_DIGEST}"',
             ]
         )
         with tempfile.TemporaryDirectory() as td:
@@ -170,7 +224,7 @@ class DirectoryScanTests(unittest.TestCase):
     def test_recursive_directory_scan(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            _write(root, "src/deep/main.py", ('AKIAIOSFODNN' + '7EXAMPLE\n'))
+            _write(root, "src/deep/main.py", f"{AWS_ACCESS_KEY}\n")
             payload = secrets_scan.collect(root)
         self.assertEqual(payload["files_scanned"], 1)
         self.assertEqual(len(payload["findings"]), 1)
@@ -179,8 +233,8 @@ class DirectoryScanTests(unittest.TestCase):
     def test_generated_dirs_excluded_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            _write(root, ".git/config", ('pass' + 'word = "hunt' + 'er2hunter2"\n'))
-            _write(root, "src/main.py", ('AKIAIOSFODNN' + '7EXAMPLE\n'))
+            _write(root, ".git/config", f"{PASSWORD_ASSIGNMENT}\n")
+            _write(root, "src/main.py", f"{AWS_ACCESS_KEY}\n")
             payload = secrets_scan.collect(root)
         self.assertEqual(len(payload["findings"]), 1)
         self.assertNotIn(".git", payload["findings"][0]["path"])
@@ -189,8 +243,8 @@ class DirectoryScanTests(unittest.TestCase):
     def test_custom_exclude_pattern(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            _write(root, "vendor/bundle.js", ('AKIAIOSFODNN' + '7EXAMPLE\n'))
-            _write(root, "main.py", ('AKIAIOSFODNN' + '7EXAMPLE\n'))
+            _write(root, "vendor/bundle.js", f"{AWS_ACCESS_KEY}\n")
+            _write(root, "main.py", f"{AWS_ACCESS_KEY}\n")
             payload = secrets_scan.collect(root, excludes=("vendor",))
         self.assertEqual(len(payload["findings"]), 1)
         self.assertIn("main.py", payload["findings"][0]["path"])
@@ -199,7 +253,7 @@ class DirectoryScanTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             path = root / "blob.bin"
-            path.write_bytes((b'A\x00B AKIAIOSF' + b'ODNN7EXAMPLE'))
+            path.write_bytes(b"A\x00B " + AWS_ACCESS_KEY.encode("ascii"))
             payload = secrets_scan.collect(root)
         self.assertEqual(payload["skipped_binary"], 1)
         self.assertEqual(payload["finding_count"], 0)
@@ -208,7 +262,7 @@ class DirectoryScanTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             big = root / "big.txt"
-            big.write_text(('AKIAIOSFODNN' + '7EXAMPLE\n') + "x" * 200)
+            big.write_text(f"{AWS_ACCESS_KEY}\n" + "x" * 200)
             payload = secrets_scan.collect(root, max_size=50)
         self.assertEqual(payload["skipped_oversize"], 1)
         self.assertEqual(payload["finding_count"], 0)
@@ -216,8 +270,8 @@ class DirectoryScanTests(unittest.TestCase):
     def test_unreadable_file_recorded_not_aborting(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            _write(root, "good.txt", ('AKIAIOSFODNN' + '7EXAMPLE\n'))
-            _write(root, "locked.txt", ('AKIAIOSFODNN' + '7EXAMPLE\n'))
+            _write(root, "good.txt", f"{AWS_ACCESS_KEY}\n")
+            _write(root, "locked.txt", f"{AWS_ACCESS_KEY}\n")
             original = secrets_scan._read_bytes
 
             def fake_read(path: Path) -> bytes:
@@ -235,11 +289,7 @@ class DirectoryScanTests(unittest.TestCase):
 
     def test_result_limit_truncates(self) -> None:
         content = "\n".join(
-            [
-                ('AKIA12345678' + '90123456'),
-                ('AKIAABCDEFGH' + 'IJKLMNOP'),
-                ('AKIAQAZWSXED' + 'CRFVTGBM'),
-            ]
+            [AWS_ACCESS_KEY_SEQ, AWS_ACCESS_KEY_ALPHA, AWS_ACCESS_KEY_QWERTY]
         )
         with tempfile.TemporaryDirectory() as td:
             path = _write(Path(td), "app.py", content)
@@ -248,9 +298,7 @@ class DirectoryScanTests(unittest.TestCase):
         self.assertEqual(payload["finding_count"], 2)
 
     def test_min_severity_filters_display_only(self) -> None:
-        content = "\n".join(
-            [('AKIAIOSFODNN' + '7EXAMPLE'), f'settings_note = "{ENTROPY_VALUE}"']
-        )
+        content = "\n".join([AWS_ACCESS_KEY, f'settings_note = "{ENTROPY_VALUE}"'])
         with tempfile.TemporaryDirectory() as td:
             path = _write(Path(td), "app.py", content)
             payload = secrets_scan.collect(path, min_severity="high")
@@ -268,39 +316,35 @@ class DirectoryScanTests(unittest.TestCase):
 class SecretsCliTests(unittest.TestCase):
     def test_json_output_redacts_secret_and_parses(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            path = _write(
-                Path(td), "app.py", ('aws_secret_a' + 'ccess_key = ' + '"wJalrXUtnFE' + 'MI/K7MDENG/b' + 'PxRfiCYEXAMP' + 'LEKEY"\n')
-            )
+            path = _write(Path(td), "app.py", f"{AWS_SECRET_ASSIGNMENT}\n")
             code, stdout, _ = run_cli(
                 ["secrets", "scan", str(path), "--format", "json"]
             )
         self.assertEqual(code, EXIT_FINDINGS)
         payload = json.loads(stdout)
         self.assertTrue(payload["ok"])
-        self.assertNotIn(('wJalrXUtnFEM' + 'I'), stdout)
+        self.assertNotIn(AWS_SECRET_PREFIX, stdout)
         self.assertGreaterEqual(payload["finding_count"], 1)
         for finding in payload["findings"]:
-            self.assertNotIn(('wJalrXUtnFEM' + 'I'), finding["snippet"])
+            self.assertNotIn(AWS_SECRET_PREFIX, finding["snippet"])
 
     def test_terminal_output_redacts_secret(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            path = _write(
-                Path(td), "app.py", ('aws_secret_a' + 'ccess_key = ' + '"wJalrXUtnFE' + 'MI/K7MDENG/b' + 'PxRfiCYEXAMP' + 'LEKEY"\n')
-            )
+            path = _write(Path(td), "app.py", f"{AWS_SECRET_ASSIGNMENT}\n")
             code, stdout, _ = run_cli(["secrets", "scan", str(path)])
         self.assertEqual(code, EXIT_FINDINGS)
-        self.assertNotIn(('wJalrXUtnFEM' + 'I'), stdout)
+        self.assertNotIn(AWS_SECRET_PREFIX, stdout)
         self.assertIn("<redacted>", stdout)
 
     def test_exit_findings_on_high_finding(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            path = _write(Path(td), "app.py", ('AKIAIOSFODNN' + '7EXAMPLE\n'))
+            path = _write(Path(td), "app.py", f"{AWS_ACCESS_KEY}\n")
             code, _, _ = run_cli(["secrets", "scan", str(path)])
         self.assertEqual(code, EXIT_FINDINGS)
 
     def test_fail_on_critical_passes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            path = _write(Path(td), "app.py", ('AKIAIOSFODNN' + '7EXAMPLE\n'))
+            path = _write(Path(td), "app.py", f"{AWS_ACCESS_KEY}\n")
             code, _, _ = run_cli(
                 ["secrets", "scan", str(path), "--fail-on", "critical"]
             )
@@ -308,7 +352,7 @@ class SecretsCliTests(unittest.TestCase):
 
     def test_fail_on_none_passes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            path = _write(Path(td), "app.py", ('AKIAIOSFODNN' + '7EXAMPLE\n'))
+            path = _write(Path(td), "app.py", f"{AWS_ACCESS_KEY}\n")
             code, _, _ = run_cli(
                 ["secrets", "scan", str(path), "--fail-on", "none"]
             )
